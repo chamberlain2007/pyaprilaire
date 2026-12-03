@@ -86,6 +86,14 @@ class UnsupportedAttributeError(NackError):
     """
 
 
+class UnsupportedThermostatNameError(UnsupportedAttributeError):
+    """Raised once the thermostat has refused every attribute the location
+    and name can be read from (`THERMOSTAT_NAME_ATTRIBUTES`).
+
+    It carries the status of the NACK that refused the last of them.
+    """
+
+
 class ResponseTimeoutError(AprilaireResponseError):
     """Raised when no response arrived for a request before its timeout.
 
@@ -165,9 +173,15 @@ DEFAULT_COS_SUBSCRIPTIONS: dict[Attribute, int] = {
 type AttributeKey = tuple[FunctionalDomain, int]
 
 # IDENTIFICATION attributes that carry the thermostat location and name, in
-# the order to try them. The 6003 NACKs 5 as UNKNOWN_ATTRIBUTE and answers 4,
-# which has the same layout.
-THERMOSTAT_NAME_ATTRIBUTES = (5, 4)
+# the order to try them. Most models answer 5, so it must stay the default to
+# avoid an extra round trip; the 6003 NACKs 5 as UNKNOWN_ATTRIBUTE and answers
+# 4, which has the same layout.
+DEFAULT_THERMOSTAT_NAME_ATTRIBUTE = 5
+FALLBACK_THERMOSTAT_NAME_ATTRIBUTE = 4
+THERMOSTAT_NAME_ATTRIBUTES = (
+    DEFAULT_THERMOSTAT_NAME_ATTRIBUTE,
+    FALLBACK_THERMOSTAT_NAME_ATTRIBUTE,
+)
 
 # Attributes whose support varies by thermostat model (spec 5.1 RAT/LAT
 # sensors, spec 5.4 written outdoor temperature), paired with the attribute
@@ -616,7 +630,7 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         )
 
     async def read_thermostat_name(
-        self, attribute: int = THERMOSTAT_NAME_ATTRIBUTES[0]
+        self, attribute: int = DEFAULT_THERMOSTAT_NAME_ATTRIBUTE
     ):
         """Send a request for the thermostat location and name, from
         IDENTIFICATION `attribute` (one of `THERMOSTAT_NAME_ATTRIBUTES`)"""
@@ -761,9 +775,7 @@ class AprilaireClient(SocketClient):
         if self.is_attribute_supported(FunctionalDomain.SENSORS, 4):
             await self.read_written_outdoor_temperature()
 
-        if self.is_attribute_supported(
-            FunctionalDomain.IDENTIFICATION, self._thermostat_name_attribute()
-        ):
+        if self.is_thermostat_name_supported():
             await self.read_thermostat_name()
 
         await self.read_scheduling()  # spec Appendix J.11
@@ -785,6 +797,8 @@ class AprilaireClient(SocketClient):
         # reported as response data to the user-supplied callback.
         is_nack_error = isinstance(data, NackError)
 
+        send_thermostat_name_fallback = False
+
         if is_nack_error:
             was_supported = self.is_attribute_supported(functional_domain, attribute)
 
@@ -794,13 +808,13 @@ class AprilaireClient(SocketClient):
                 functional_domain, attribute, data
             )
 
-            if (
+            send_thermostat_name_fallback = (
                 was_supported
                 and functional_domain == FunctionalDomain.IDENTIFICATION
                 and attribute in THERMOSTAT_NAME_ATTRIBUTES[:-1]
                 and not self.is_attribute_supported(functional_domain, attribute)
-            ):
-                await self.read_thermostat_name()
+                and self.is_thermostat_name_supported()
+            )
         else:
             # Anything coming back for one of these attributes, response or
             # COS, proves the thermostat implements it.
@@ -820,6 +834,10 @@ class AprilaireClient(SocketClient):
         unresolved_entries = []
 
         for future, expected_sequence in pending_entries:
+            # `read_thermostat_name_and_wait` sends its own fallback read.
+            if expected_sequence is not None and expected_sequence == sequence:
+                send_thermostat_name_fallback = False
+
             # A future carrying an expected sequence number is pinned to the
             # one request that created it, so an unsolicited COS (spec
             # section H.4, sequence 128-255 per section F note 1) cannot
@@ -838,6 +856,9 @@ class AprilaireClient(SocketClient):
 
         if unresolved_entries:
             self.futures[future_key] = unresolved_entries
+
+        if send_thermostat_name_fallback:
+            asyncio.ensure_future(self.read_thermostat_name())
 
     def _record_unsupported_attribute(
         self,
@@ -1108,45 +1129,74 @@ class AprilaireClient(SocketClient):
             FunctionalDomain.IDENTIFICATION, 2, timeout, sequence=sequence
         )
 
-    def _thermostat_name_attribute(self) -> int:
+    def is_thermostat_name_supported(self) -> bool:
+        """Whether any of `THERMOSTAT_NAME_ATTRIBUTES` may still be read.
+
+        `False` only once the thermostat has refused all of them.
+        """
+        return any(
+            self.is_attribute_supported(FunctionalDomain.IDENTIFICATION, attribute)
+            for attribute in THERMOSTAT_NAME_ATTRIBUTES
+        )
+
+    def _next_thermostat_name_attribute_candidate(self) -> int:
         """The first of `THERMOSTAT_NAME_ATTRIBUTES` not yet proved
-        unsupported, or the last one if all of them have been"""
+        unsupported.
+
+        Raises `UnsupportedThermostatNameError` when none is left.
+        """
         for attribute in THERMOSTAT_NAME_ATTRIBUTES:
             if self.is_attribute_supported(FunctionalDomain.IDENTIFICATION, attribute):
                 return attribute
 
-        return THERMOSTAT_NAME_ATTRIBUTES[-1]
+        nack_error = self.unsupported_attributes[
+            (FunctionalDomain.IDENTIFICATION, THERMOSTAT_NAME_ATTRIBUTES[-1])
+        ]
+
+        raise UnsupportedThermostatNameError(nack_error.status, nack_error.raw_status)
 
     async def read_thermostat_name(self):
         """Send a request to read the thermostat location and name.
 
         Reads IDENTIFICATION 5, or 4 once 5 has been NACKed as unsupported.
-        Raises `UnsupportedAttributeError` once both have.
+        Raises `UnsupportedThermostatNameError` once both have; guard with
+        `is_thermostat_name_supported`.
         """
-        attribute = self._thermostat_name_attribute()
-
-        self._raise_if_unsupported(FunctionalDomain.IDENTIFICATION, attribute)
+        attribute = self._next_thermostat_name_attribute_candidate()
 
         return await self.protocol.read_thermostat_name(attribute)
 
     async def read_thermostat_name_and_wait(self, timeout: int | None = None):
         """Send a request to read the thermostat location and name and wait
-        for the response"""
-        attribute = self._thermostat_name_attribute()
-        sequence = await self.read_thermostat_name()
+        for the response, falling back through `THERMOSTAT_NAME_ATTRIBUTES`
+        within the one `timeout`.
 
-        try:
-            return await self.wait_for_response(
-                FunctionalDomain.IDENTIFICATION, attribute, timeout, sequence=sequence
-            )
-        except UnsupportedAttributeError:
-            if attribute == THERMOSTAT_NAME_ATTRIBUTES[-1]:
-                raise
+        Raises `UnsupportedThermostatNameError` once every attribute has been
+        refused.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        remaining = timeout
 
-        # `data_received` sent the fallback read when the NACK arrived.
-        return await self.wait_for_response(
-            FunctionalDomain.IDENTIFICATION, self._thermostat_name_attribute(), timeout
-        )
+        while True:
+            attribute = self._next_thermostat_name_attribute_candidate()
+            sequence = await self.protocol.read_thermostat_name(attribute)
+
+            try:
+                return await self.wait_for_response(
+                    FunctionalDomain.IDENTIFICATION,
+                    attribute,
+                    remaining,
+                    sequence=sequence,
+                )
+            except UnsupportedAttributeError as exc:
+                if not self.is_thermostat_name_supported():
+                    raise UnsupportedThermostatNameError(
+                        exc.status, exc.raw_status
+                    ) from exc
+
+            if deadline is not None:
+                remaining = max(deadline - loop.time(), 0)
 
     async def read_dehumidification_setpoint(self):
         """Send a request for the dehumidification setpoint"""
