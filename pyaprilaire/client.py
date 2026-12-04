@@ -12,9 +12,8 @@ from .socket_client import SocketClient
 
 _LOGGER = logging.getLogger(__name__)
 
-# Spec section F lets CNT reach 0xFFFF, but the longest payload in `MAPPING`
-# is 47 bytes, so a CNT high byte other than 0 means the stream has lost its
-# frame boundaries (a stray or dropped byte shifts CNT by at least 256).
+# Spec section F allows CNT up to 0xFFFF, but no MAPPING payload exceeds 47
+# bytes, so a CNT high byte other than 0 means lost frame boundaries.
 MAX_FRAME_LENGTH = 255 + 5
 
 # Spec section F: the shortest frame is a NACK, CNT 2.
@@ -230,6 +229,7 @@ class _AprilaireClientProtocol(asyncio.Protocol):
 
         self._receive_buffer = bytearray()
         self._resyncing = False
+        self._skipped = 0
 
     def _get_sequence(self):
         self.sequence = (self.sequence + 1) % 128
@@ -293,6 +293,7 @@ class _AprilaireClientProtocol(asyncio.Protocol):
 
         self._receive_buffer = bytearray()
         self._resyncing = False
+        self._skipped = 0
 
         asyncio.ensure_future(self._queue_loop())
 
@@ -303,22 +304,18 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         """Buffer newly-received bytes and parse whatever complete frames
         that leaves available.
 
-        A single TCP read can contain several frames, or only part of one, so
-        a trailing partial frame stays buffered for the next call. A frame
-        failing its CRC or claiming an impossible length means the stream has
-        lost its frame boundaries, so the buffer resyncs on the next complete
-        frame with a valid CRC instead of waiting on a length that is wrong.
+        A trailing partial frame stays buffered for the next call. After a
+        corrupt frame, bytes are skipped until a frame that decodes.
         """
         buffer = self._receive_buffer
         buffer.extend(data)
         frames: list[bytes] = []
 
         while len(buffer) >= 4:
-            frame_length = (buffer[2] << 8 | buffer[3]) + 5
+            frame_length = self._frame_length(buffer, 0)
 
-            if frame_length > MAX_FRAME_LENGTH:
-                del buffer[0]
-                self._resyncing = True
+            if frame_length is None:
+                self._skip(1)
                 continue
 
             if len(buffer) < frame_length:
@@ -327,34 +324,80 @@ class _AprilaireClientProtocol(asyncio.Protocol):
                 if start is None:
                     break
 
-                del buffer[:start]
+                self._skip(start)
                 continue
 
             frame = bytes(buffer[:frame_length])
 
-            if not Packet._verify_crc(frame[:-1], frame[-1]):
-                del buffer[0]
-                self._resyncing = True
+            if not self._is_frame(frame, strict=self._resyncing):
+                # Trust CNT when it leads to another header.
+                whole = not self._resyncing and self._is_header(buffer, frame_length)
+                self._skip(frame_length if whole else 1)
                 continue
 
             del buffer[:frame_length]
-            self._resyncing = False
             frames.append(frame)
+
+            if self._resyncing:
+                _LOGGER.debug("Resynced after skipping %d bytes", self._skipped)
+                self._resyncing = False
 
         return [packet for frame in frames for packet in Packet.parse(frame)]
 
+    def _skip(self, count: int) -> None:
+        """Drop `count` bytes from the receive buffer while resyncing"""
+        if not self._resyncing:
+            _LOGGER.warning("Skipping received data that isn't a valid frame")
+            self._resyncing = True
+            self._skipped = 0
+
+        del self._receive_buffer[:count]
+        self._skipped += count
+
     @staticmethod
-    def _find_frame(buffer: bytearray) -> int | None:
-        """Return where the first complete frame with a valid CRC after the
-        start of `buffer` begins, or None"""
+    def _frame_length(buffer: bytearray, start: int) -> int | None:
+        """Return the length the header at `start` claims, or None if no
+        frame can be that long"""
+        frame_length = (buffer[start + 2] << 8 | buffer[start + 3]) + 5
+
+        if MIN_FRAME_LENGTH <= frame_length <= MAX_FRAME_LENGTH:
+            return frame_length
+
+        return None
+
+    @classmethod
+    def _is_header(cls, buffer: bytearray, start: int) -> bool:
+        """Return whether a plausible frame header starts at `start`"""
+        return (
+            len(buffer) >= start + 4
+            and buffer[start] == 1
+            and cls._frame_length(buffer, start) is not None
+        )
+
+    @staticmethod
+    def _is_frame(frame: bytes, strict: bool) -> bool:
+        """Return whether `frame` has a valid CRC and, if `strict`, also
+        revision 1 and a payload that decodes"""
+        if not Packet._verify_crc(frame[:-1], frame[-1]):
+            return False
+
+        return not strict or (
+            frame[0] == 1 and Packet._parse_frame(frame).error is None
+        )
+
+    @classmethod
+    def _find_frame(cls, buffer: bytearray) -> int | None:
+        """Return where the first complete, decodable frame after the start
+        of `buffer` begins, or None"""
         for start in range(1, len(buffer) - MIN_FRAME_LENGTH + 1):
-            frame_length = (buffer[start + 2] << 8 | buffer[start + 3]) + 5
-            frame = buffer[start : start + frame_length]
+            frame_length = cls._frame_length(buffer, start)
 
             if (
-                MIN_FRAME_LENGTH <= frame_length <= MAX_FRAME_LENGTH
-                and len(frame) == frame_length
-                and Packet._verify_crc(frame[:-1], frame[-1])
+                frame_length is not None
+                and len(buffer) >= start + frame_length
+                and cls._is_frame(
+                    bytes(buffer[start : start + frame_length]), strict=True
+                )
             ):
                 return start
 
@@ -483,6 +526,7 @@ class _AprilaireClientProtocol(asyncio.Protocol):
 
         self._receive_buffer = bytearray()
         self._resyncing = False
+        self._skipped = 0
 
         if self.reconnect_action:
             asyncio.ensure_future(self.reconnect_action())
