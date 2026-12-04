@@ -41,3 +41,5 @@ jobs:
           thresholdNew: 1.0
           thresholdModified: 1.0
         if: github.event_name == 'pull_request'
+        # Fork PRs get a read-only token, so posting the coverage comment fails there.
+        continue-on-error: ${{ github.event.pull_request.head.repo.full_name != github.repository }}

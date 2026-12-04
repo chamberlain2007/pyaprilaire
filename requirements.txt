@@ -22,7 +22,7 @@ crc==8.0.0
     # via pyaprilaire (pyproject.toml)
 distlib==0.4.3
     # via virtualenv
-filelock==3.32.6
+filelock==4.1.1
     # via
     #   python-discovery
     #   virtualenv
@@ -43,7 +43,7 @@ mdit-py-plugins==0.6.1
     # via textual
 mdurl==0.1.2
     # via markdown-it-py
-nodeenv==1.10.0
+nodeenv==1.11.0
     # via pre-commit
 packaging==26.3
     # via
@@ -52,7 +52,7 @@ packaging==26.3
     #   wheel
 pip-tools==7.6.1
     # via pyaprilaire (pyproject.toml)
-platformdirs==4.11.4
+platformdirs==4.13.0
     # via
     #   textual
     #   virtualenv
@@ -60,7 +60,7 @@ pluggy==1.6.0
     # via
     #   pytest
     #   pytest-cov
-pre-commit==4.6.2
+pre-commit==4.7.0
     # via pyaprilaire (pyproject.toml)
 pygments==2.21.0
     # via

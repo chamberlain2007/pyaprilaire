@@ -9,11 +9,13 @@ from pyaprilaire.client import (
     COS_SUBSCRIPTIONS,
     COS_SUBSCRIPTIONS_READ_TIMEOUT,
     DEFAULT_COS_SUBSCRIPTIONS,
+    THERMOSTAT_NAME_ATTRIBUTES,
     AprilaireClient,
     AprilaireResponseError,
     NackError,
     ResponseTimeoutError,
     UnsupportedAttributeError,
+    UnsupportedThermostatNameError,
     _AprilaireClientProtocol,
 )
 from pyaprilaire.const import Action, Attribute, FunctionalDomain, NackStatus
@@ -2232,6 +2234,281 @@ async def test_client_unsupported_attributes_survive_a_reconnect(
     client.protocol = client.create_protocol()
 
     assert not client.is_attribute_supported(FunctionalDomain.SENSORS, 1)
+
+
+def _queued_packets(protocol: _AprilaireClientProtocol) -> list[Packet]:
+    return list(protocol.packet_queue._queue)
+
+
+async def _nack_thermostat_name_attribute(
+    client: AprilaireClient, attribute: int, sequence: int = 1
+):
+    await client.data_received(
+        FunctionalDomain.IDENTIFICATION,
+        attribute,
+        NackError(NackStatus.UNKNOWN_ATTRIBUTE, int(NackStatus.UNKNOWN_ATTRIBUTE)),
+        sequence,
+    )
+
+
+async def test_protocol_read_thermostat_name_from_attribute_4(
+    protocol: _AprilaireClientProtocol,
+):
+    await protocol.read_thermostat_name(4)
+
+    assertPacketQueueContains(
+        protocol, Packet(Action.READ_REQUEST, FunctionalDomain.IDENTIFICATION, 4)
+    )
+
+
+async def test_client_thermostat_name_nack_reads_attribute_4(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    """The 6003 NACKs IDENTIFICATION 5 as an unknown attribute and serves
+    the location and name on attribute 4, so that NACK sends the read of 4."""
+
+    await _nack_thermostat_name_attribute(client, 5)
+    await asyncio.sleep(0)
+
+    assert _queued_packets(protocol) == [
+        Packet(Action.READ_REQUEST, FunctionalDomain.IDENTIFICATION, 4)
+    ]
+
+    await _nack_thermostat_name_attribute(client, 5)
+    await asyncio.sleep(0)
+
+    assert protocol.packet_queue.qsize() == 1
+
+
+async def test_client_thermostat_name_nack_resolves_waiters_without_fallback(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    """With 4 already refused there is no fallback to send, and the NACK of
+    5 must still fail every wait on it."""
+
+    await _nack_thermostat_name_attribute(client, 4)
+
+    wait = asyncio.ensure_future(
+        client.wait_for_response(FunctionalDomain.IDENTIFICATION, 5, 1)
+    )
+    await asyncio.sleep(0)
+
+    await _nack_thermostat_name_attribute(client, 5)
+    await asyncio.sleep(0)
+
+    with pytest.raises(UnsupportedAttributeError):
+        await wait
+
+    assert protocol.packet_queue.qsize() == 0
+
+
+async def test_client_read_thermostat_name_uses_attribute_4_after_nack(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    await _nack_thermostat_name_attribute(client, 5)
+    await asyncio.sleep(0)
+    protocol._empty_packet_queue()
+
+    await client.read_thermostat_name()
+
+    assert _queued_packets(protocol) == [
+        Packet(Action.READ_REQUEST, FunctionalDomain.IDENTIFICATION, 4)
+    ]
+
+
+async def test_client_is_thermostat_name_supported(client: AprilaireClient):
+    assert client.is_thermostat_name_supported()
+
+    await _nack_thermostat_name_attribute(client, 5)
+
+    assert client.is_thermostat_name_supported()
+
+    await _nack_thermostat_name_attribute(client, 4)
+
+    assert not client.is_thermostat_name_supported()
+
+
+async def test_client_read_thermostat_name_raises_once_both_attributes_nacked(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    await _nack_thermostat_name_attribute(client, 5)
+    await _nack_thermostat_name_attribute(client, 4)
+    await asyncio.sleep(0)
+    protocol._empty_packet_queue()
+
+    with pytest.raises(UnsupportedThermostatNameError) as exc_info:
+        await client.read_thermostat_name()
+
+    assert exc_info.value.status == NackStatus.UNKNOWN_ATTRIBUTE
+    assert isinstance(exc_info.value, UnsupportedAttributeError)
+    assert protocol.packet_queue.qsize() == 0
+
+
+async def _next_queued_packet(protocol: _AprilaireClientProtocol) -> Packet:
+    while protocol.packet_queue.qsize() < 1:
+        await asyncio.sleep(0)
+
+    return protocol.packet_queue.get_nowait()
+
+
+async def _nack_packet(client: AprilaireClient, packet: Packet):
+    await client.data_received(
+        packet.functional_domain,
+        packet.attribute,
+        NackError(NackStatus.UNKNOWN_ATTRIBUTE, int(NackStatus.UNKNOWN_ATTRIBUTE)),
+        packet.sequence,
+    )
+
+
+async def test_client_read_thermostat_name_and_wait_falls_back_to_attribute_4(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    name_data = {Attribute.LOCATION: "T3M3B5", Attribute.NAME: "Whole Home"}
+
+    async def answer():
+        first_request = await _next_queued_packet(protocol)
+
+        assert first_request == Packet(
+            Action.READ_REQUEST, FunctionalDomain.IDENTIFICATION, 5
+        )
+
+        await _nack_packet(client, first_request)
+
+        fallback_request = await _next_queued_packet(protocol)
+
+        assert fallback_request == Packet(
+            Action.READ_REQUEST, FunctionalDomain.IDENTIFICATION, 4
+        )
+
+        await client.data_received(
+            FunctionalDomain.IDENTIFICATION, 4, name_data, fallback_request.sequence
+        )
+
+    answer_task = asyncio.ensure_future(answer())
+
+    assert await client.read_thermostat_name_and_wait(5) == name_data
+
+    await answer_task
+    await asyncio.sleep(0)
+
+    # The waiter sent the read of 4 itself, so the NACK handler sent none.
+    assert protocol.packet_queue.qsize() == 0
+
+
+async def test_client_read_thermostat_name_and_wait_after_concurrent_nack(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    """A NACK of 5 that arrives after another request already proved 5
+    unsupported still sends this caller's own read of 4."""
+
+    name_data = {Attribute.LOCATION: "T3M3B5", Attribute.NAME: "Whole Home"}
+
+    async def answer():
+        first_request = await _next_queued_packet(protocol)
+
+        await _nack_thermostat_name_attribute(
+            client, 5, sequence=first_request.sequence + 1
+        )
+        await asyncio.sleep(0)
+        protocol._empty_packet_queue()
+
+        await _nack_packet(client, first_request)
+
+        fallback_request = await _next_queued_packet(protocol)
+
+        assert fallback_request.attribute == 4
+
+        await client.data_received(
+            FunctionalDomain.IDENTIFICATION, 4, name_data, fallback_request.sequence
+        )
+
+    answer_task = asyncio.ensure_future(answer())
+
+    assert await client.read_thermostat_name_and_wait(5) == name_data
+
+    await answer_task
+
+
+async def test_client_read_thermostat_name_and_wait_raises_once_both_nacked(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    async def answer():
+        for _ in THERMOSTAT_NAME_ATTRIBUTES:
+            await _nack_packet(client, await _next_queued_packet(protocol))
+
+    answer_task = asyncio.ensure_future(answer())
+
+    with pytest.raises(UnsupportedThermostatNameError):
+        await client.read_thermostat_name_and_wait(5)
+
+    await answer_task
+    await asyncio.sleep(0)
+
+    assert protocol.packet_queue.qsize() == 0
+
+
+async def test_client_read_thermostat_name_and_wait_shares_one_timeout(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    timeout = 0.2
+
+    async def answer():
+        await asyncio.sleep(timeout / 2)
+        await _nack_packet(client, await _next_queued_packet(protocol))
+
+    answer_task = asyncio.ensure_future(answer())
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    with pytest.raises(ResponseTimeoutError) as exc_info:
+        await client.read_thermostat_name_and_wait(timeout)
+
+    await answer_task
+
+    assert exc_info.value.attribute == 4
+    assert loop.time() - started < timeout * 1.5
+
+
+async def test_client_update_status_reads_thermostat_name_from_attribute_4(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    client.wait_for_response = AsyncMock(return_value=None)
+
+    await _nack_thermostat_name_attribute(client, 5)
+    protocol._empty_packet_queue()
+
+    with patch("asyncio.sleep", new=AsyncMock()):
+        await client._update_status()
+
+    identification_reads = [
+        packet.attribute
+        for packet in _queued_packets(protocol)
+        if packet.functional_domain == FunctionalDomain.IDENTIFICATION
+    ]
+
+    assert identification_reads == [2, 4]
+
+
+async def test_client_update_status_skips_thermostat_name_once_both_nacked(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    client.wait_for_response = AsyncMock(return_value=None)
+
+    await _nack_thermostat_name_attribute(client, 5)
+    await _nack_thermostat_name_attribute(client, 4)
+    protocol._empty_packet_queue()
+
+    with patch("asyncio.sleep", new=AsyncMock()):
+        await client._update_status()
+
+    identification_reads = [
+        packet.attribute
+        for packet in _queued_packets(protocol)
+        if packet.functional_domain == FunctionalDomain.IDENTIFICATION
+    ]
+
+    assert identification_reads == [2]
 
 
 async def test_reconnect_with_delay_logs_connection_lost(
