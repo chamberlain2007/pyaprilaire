@@ -46,9 +46,10 @@ UNSUPPORTED_NACK_STATUSES = frozenset(
     }
 )
 
-# NACK status codes that are a device's normal answer for an attribute it
-# lacks or can't serve right now, rather than a fault in the request. Callers
-# still get a `NackError`, so these are logged at debug rather than error.
+# NACK status codes that are a device's normal answer to a read of an
+# attribute it lacks or can't serve right now. For a tracked read, the waiter
+# gets a `NackError` and an attribute proved unsupported is logged once, so
+# these are logged at debug; a write or an untracked NACK stays at error.
 EXPECTED_NACK_STATUSES = UNSUPPORTED_NACK_STATUSES | {
     NackStatus.ATTRIBUTE_NOT_AVAILABLE_TRY_LATER
 }
@@ -403,8 +404,14 @@ class _AprilaireClientProtocol(asyncio.Protocol):
                 asyncio.ensure_future(self._retry_packet(original_packet))
                 return
 
+        expected = (
+            status in EXPECTED_NACK_STATUSES
+            and in_flight is not None
+            and in_flight[0].action == Action.READ_REQUEST
+        )
+
         _LOGGER.log(
-            logging.DEBUG if status in EXPECTED_NACK_STATUSES else logging.ERROR,
+            logging.DEBUG if expected else logging.ERROR,
             "Received NACK: %s, sequence=%d",
             status.name if status is not None else f"unknown status 0x{raw_status:02X}",
             packet.sequence,
@@ -918,6 +925,14 @@ class AprilaireClient(SocketClient):
             return nack_error
 
         key = (functional_domain, attribute)
+
+        if key not in self.unsupported_attributes:
+            _LOGGER.warning(
+                "Thermostat does not support %s %d (%s); not requesting it again",
+                functional_domain.name,
+                attribute,
+                nack_error.status.name,
+            )
 
         unsupported_error = UnsupportedAttributeError(
             nack_error.status, nack_error.raw_status

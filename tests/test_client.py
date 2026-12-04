@@ -2560,3 +2560,73 @@ async def test_protocol_nack_log_level(
     (record,) = [r for r in caplog.records if "Received NACK" in r.message]
     assert record.levelno == level
     assert status.name in record.message
+
+
+async def test_protocol_expected_nack_still_reaches_callback(
+    protocol: _AprilaireClientProtocol,
+):
+    packet = Packet(Action.READ_REQUEST, FunctionalDomain.CONTROL, 3)
+    await protocol._send_packet(packet)
+
+    protocol.data_received(
+        _nack_frame(packet.sequence, int(NackStatus.UNKNOWN_ATTRIBUTE))
+    )
+    await asyncio.sleep(0)
+
+    protocol.data_received_callback.assert_awaited_once()
+    domain, attribute, error, sequence = protocol.data_received_callback.await_args.args
+    assert (domain, attribute, sequence) == (
+        FunctionalDomain.CONTROL,
+        3,
+        packet.sequence,
+    )
+    assert isinstance(error, NackError)
+    assert error.status == NackStatus.UNKNOWN_ATTRIBUTE
+
+
+async def test_protocol_write_nack_logged_as_error(
+    protocol: _AprilaireClientProtocol, caplog
+):
+    packet = Packet(
+        Action.WRITE,
+        FunctionalDomain.CONTROL,
+        1,
+        data={Attribute.MODE: 1},
+    )
+    await protocol._send_packet(packet)
+
+    with caplog.at_level(logging.DEBUG, logger="pyaprilaire.client"):
+        protocol.data_received(
+            _nack_frame(packet.sequence, int(NackStatus.UNKNOWN_ATTRIBUTE))
+        )
+
+    (record,) = [r for r in caplog.records if "Received NACK" in r.message]
+    assert record.levelno == logging.ERROR
+
+
+async def test_protocol_untracked_nack_logged_as_error(
+    protocol: _AprilaireClientProtocol, caplog
+):
+    with caplog.at_level(logging.DEBUG, logger="pyaprilaire.client"):
+        protocol.data_received(_nack_frame(42, int(NackStatus.UNKNOWN_ATTRIBUTE)))
+
+    (record,) = [r for r in caplog.records if "Received NACK" in r.message]
+    assert record.levelno == logging.ERROR
+
+
+async def test_client_unsupported_attribute_warned_once(
+    client: AprilaireClient, caplog
+):
+    with caplog.at_level(logging.DEBUG, logger="pyaprilaire.client"):
+        for _ in range(2):
+            await client.data_received(
+                FunctionalDomain.SENSORS,
+                1,
+                NackError(NackStatus.UNSUPPORTED_MODEL, 0x0A),
+                1,
+            )
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "SENSORS 1" in warnings[0].message
+    assert "UNSUPPORTED_MODEL" in warnings[0].message
