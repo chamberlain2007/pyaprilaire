@@ -407,7 +407,8 @@ async def test_protocol_reconnects_leave_no_queue_loops(
         return [
             task
             for task in asyncio.all_tasks()
-            if task.get_coro().__qualname__.endswith("_queue_loop")
+            if (coro := task.get_coro()) is not None
+            and coro.__qualname__.endswith("_queue_loop")
         ]
 
     for _ in range(3):
@@ -417,6 +418,25 @@ async def test_protocol_reconnects_leave_no_queue_loops(
         await asyncio.sleep(0)
 
     assert not queue_loops()
+
+
+async def test_protocol_connection_task_failure_is_logged(
+    protocol: _AprilaireClientProtocol, caplog
+):
+    async def connected_action():
+        raise RuntimeError("boom")
+
+    protocol._queue_loop = AsyncMock()
+    protocol.connected_action = connected_action
+
+    with caplog.at_level(logging.ERROR, logger="pyaprilaire.client"):
+        protocol.connection_made(Mock(asyncio.Transport))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    assert "Connection task failed" in caplog.text
+    assert "boom" in caplog.text
+    assert not protocol._connection_tasks
 
 
 async def test_protocol_connection_lost_cancels_nack_retry(

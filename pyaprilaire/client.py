@@ -235,7 +235,13 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         """Run `coroutine` until it finishes or the connection is lost"""
         task = asyncio.ensure_future(coroutine)
         self._connection_tasks.add(task)
-        task.add_done_callback(self._connection_tasks.discard)
+        task.add_done_callback(self._connection_task_done)
+
+    def _connection_task_done(self, task: asyncio.Future) -> None:
+        self._connection_tasks.discard(task)
+
+        if not task.cancelled() and (exception := task.exception()) is not None:
+            _LOGGER.error("Connection task failed", exc_info=exception)
 
     def _get_sequence(self):
         self.sequence = (self.sequence + 1) % 128
