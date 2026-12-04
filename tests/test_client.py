@@ -9,6 +9,7 @@ from pyaprilaire.client import (
     COS_SUBSCRIPTIONS,
     COS_SUBSCRIPTIONS_READ_TIMEOUT,
     DEFAULT_COS_SUBSCRIPTIONS,
+    MAX_FRAME_LENGTH,
     THERMOSTAT_NAME_ATTRIBUTES,
     AprilaireClient,
     AprilaireResponseError,
@@ -281,34 +282,103 @@ def test_protocol_data_received_split_frame_followed_by_complete_frame(
         assert sequence == 1
 
 
+_CONTROL_FRAME = bytes([1, 1, 0, 7, 3, 2, 1, 1, 2, 10, 20, 107])
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    [
+        pytest.param(lambda f: f[:2] + bytes([f[2] ^ 0x40]) + f[3:], id="length"),
+        pytest.param(lambda f: b"\x00" + f, id="stray_byte"),
+        pytest.param(lambda f: f[:4] + f[5:], id="dropped_byte"),
+        pytest.param(lambda f: f[:6] + bytes([f[6] ^ 0xFF]) + f[7:], id="payload"),
+        pytest.param(lambda f: f[:-1] + bytes([f[-1] ^ 0xFF]), id="crc"),
+    ],
+)
+def test_protocol_data_received_resyncs_after_corruption(
+    protocol: _AprilaireClientProtocol, corrupt
+):
+    protocol.data_received(corrupt(_CONTROL_FRAME))
+    protocol.data_received(_CONTROL_FRAME * 3)
+
+    # A stray byte leaves the corrupted frame itself intact and recoverable.
+    assert protocol.data_received_callback.call_count >= 3
+    assert protocol._receive_buffer == bytearray()
+    assert not protocol._resyncing
+
+
+def test_protocol_data_received_resyncs_across_reads(
+    protocol: _AprilaireClientProtocol,
+):
+    protocol.data_received(b"\x00" + _CONTROL_FRAME[:6])
+
+    assert protocol.data_received_callback.call_count == 0
+
+    protocol.data_received(_CONTROL_FRAME[6:])
+    protocol.data_received(_CONTROL_FRAME)
+
+    assert protocol.data_received_callback.call_count >= 1
+    assert protocol._receive_buffer == bytearray()
+
+
+def test_protocol_data_received_resync_skips_to_next_valid_frame(
+    protocol: _AprilaireClientProtocol,
+):
+    nack = [1, 1, 0, 2, 6, 7]
+    bad_nack = bytes(nack + [Packet._generate_crc(nack) ^ 0xFF])
+    # After the bad CRC, this claims a 200-byte payload that never arrives.
+    false_header = bytes([1, 1, 0, 200])
+
+    protocol.data_received(bad_nack + false_header)
+
+    assert protocol._resyncing
+    assert protocol.data_received_callback.call_count == 0
+
+    protocol.data_received(_CONTROL_FRAME)
+
+    assert protocol.data_received_callback.call_count == 1
+    assert protocol._receive_buffer == bytearray()
+    assert not protocol._resyncing
+
+
+def test_protocol_data_received_split_frame_waits_without_resync(
+    protocol: _AprilaireClientProtocol,
+):
+    # A clean stream never resyncs, so a frame split across reads is
+    # delivered whole rather than scanned for frames inside it.
+    for index in range(len(_CONTROL_FRAME)):
+        protocol.data_received(_CONTROL_FRAME[index : index + 1])
+
+    assert protocol.data_received_callback.call_count == 1
+    assert not protocol._resyncing
+
+
+def test_protocol_connection_made_clears_resync(
+    protocol: _AprilaireClientProtocol,
+):
+    protocol._queue_loop = AsyncMock()
+    protocol.data_received(bytes([1, 1, 0xFF, 0xFF]))
+
+    assert protocol._resyncing
+
+    protocol.connection_made(None)
+
+    assert not protocol._resyncing
+
+
 def test_protocol_data_received_never_completing_frame_capped(
     protocol: _AprilaireClientProtocol,
 ):
     # A peer that claims a huge frame (CNT close to its 65535 max) but never
     # finishes sending it must not be allowed to grow the receive buffer
-    # without bound. Declare CNT = 65535 and dribble in data below that cap
-    # without ever completing the frame; once the accumulated buffer would
-    # exceed the max possible frame size, it must be dropped rather than
-    # grown further, and no exception should reach the caller.
+    # without bound, and no exception should reach the caller.
     header = bytes([1, 1, 0xFF, 0xFF])  # REV, SEQ, CNT=65535
     chunk = bytes([0xAA]) * 4096
-
-    buffer_lengths = []
 
     for _ in range(20):
         protocol.data_received(header + chunk)
 
-        buffer_lengths.append(len(protocol._receive_buffer))
-
-        assert buffer_lengths[-1] <= 65535 + 5
-
-    # The buffer must actually have been dropped at some point rather than
-    # merely coincidentally staying under the cap - it would otherwise have
-    # grown monotonically to 20 * 4100 = 82000 bytes.
-    assert any(
-        later < earlier
-        for earlier, later in zip(buffer_lengths, buffer_lengths[1:], strict=False)
-    )
+        assert len(protocol._receive_buffer) <= MAX_FRAME_LENGTH
 
     assert protocol.data_received_callback.call_count == 0
 

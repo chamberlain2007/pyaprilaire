@@ -12,10 +12,13 @@ from .socket_client import SocketClient
 
 _LOGGER = logging.getLogger(__name__)
 
-# Spec section F: CNT is 2 bytes, so a complete frame is at most CNT + 5
-# (REV, SEQ, CNT high/low, PAYLOAD, CRC) bytes. A buffer past this holds no
-# complete frame and never will.
-MAX_BUFFER_SIZE = 65535 + 5
+# Spec section F lets CNT reach 0xFFFF, but the longest payload in `MAPPING`
+# is 47 bytes, so a CNT high byte other than 0 means the stream has lost its
+# frame boundaries (a stray or dropped byte shifts CNT by at least 256).
+MAX_FRAME_LENGTH = 255 + 5
+
+# Spec section F: the shortest frame is a NACK, CNT 2.
+MIN_FRAME_LENGTH = 2 + 5
 
 # Spec section H.5 "Action in Case of NACK": the only status codes whose
 # action is to retry rather than to clear the transaction from the queue.
@@ -226,6 +229,7 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         self._in_flight_requests: dict[int, tuple[Packet, int]] = {}
 
         self._receive_buffer = bytearray()
+        self._resyncing = False
 
     def _get_sequence(self):
         self.sequence = (self.sequence + 1) % 128
@@ -288,6 +292,7 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         self._empty_packet_queue()
 
         self._receive_buffer = bytearray()
+        self._resyncing = False
 
         asyncio.ensure_future(self._queue_loop())
 
@@ -299,24 +304,61 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         that leaves available.
 
         A single TCP read can contain several frames, or only part of one, so
-        a trailing partial frame stays buffered for the next call.
+        a trailing partial frame stays buffered for the next call. A frame
+        failing its CRC or claiming an impossible length means the stream has
+        lost its frame boundaries, so the buffer resyncs on the next complete
+        frame with a valid CRC instead of waiting on a length that is wrong.
         """
-        self._receive_buffer.extend(data)
+        buffer = self._receive_buffer
+        buffer.extend(data)
+        frames: list[bytes] = []
 
-        parseable_length = Packet.get_parseable_length(self._receive_buffer)
+        while len(buffer) >= 4:
+            frame_length = (buffer[2] << 8 | buffer[3]) + 5
 
-        if parseable_length == 0:
-            if len(self._receive_buffer) > MAX_BUFFER_SIZE:  # pragma: no cover
-                # Unreachable while get_parseable_length always finds a
-                # frame boundary in a buffer this long.
-                self._receive_buffer = bytearray()
+            if frame_length > MAX_FRAME_LENGTH:
+                del buffer[0]
+                self._resyncing = True
+                continue
 
-            return []
+            if len(buffer) < frame_length:
+                start = self._find_frame(buffer) if self._resyncing else None
 
-        parseable_data = bytes(self._receive_buffer[:parseable_length])
-        del self._receive_buffer[:parseable_length]
+                if start is None:
+                    break
 
-        return list(Packet.parse(parseable_data))
+                del buffer[:start]
+                continue
+
+            frame = bytes(buffer[:frame_length])
+
+            if not Packet._verify_crc(frame[:-1], frame[-1]):
+                del buffer[0]
+                self._resyncing = True
+                continue
+
+            del buffer[:frame_length]
+            self._resyncing = False
+            frames.append(frame)
+
+        return [packet for frame in frames for packet in Packet.parse(frame)]
+
+    @staticmethod
+    def _find_frame(buffer: bytearray) -> int | None:
+        """Return where the first complete frame with a valid CRC after the
+        start of `buffer` begins, or None"""
+        for start in range(1, len(buffer) - MIN_FRAME_LENGTH + 1):
+            frame_length = (buffer[start + 2] << 8 | buffer[start + 3]) + 5
+            frame = buffer[start : start + frame_length]
+
+            if (
+                MIN_FRAME_LENGTH <= frame_length <= MAX_FRAME_LENGTH
+                and len(frame) == frame_length
+                and Packet._verify_crc(frame[:-1], frame[-1])
+            ):
+                return start
+
+        return None
 
     def data_received(self, data: bytes) -> None:
         """Called when data has been received from the socket"""
@@ -440,6 +482,7 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         self.transport = None
 
         self._receive_buffer = bytearray()
+        self._resyncing = False
 
         if self.reconnect_action:
             asyncio.ensure_future(self.reconnect_action())
