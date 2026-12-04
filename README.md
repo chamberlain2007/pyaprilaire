@@ -10,16 +10,64 @@ pyaprilaire is generally compatible with AprilAire [Home Automation](https://www
 
 In order to connect to the thermostat, you will need to enable automation mode. This involves going into the Contractor Menu on your thermostat and changing the Connection Type to Automation. Please look up the instructions for your model, as this can vary between models.
 
+# Using the library
+
+`AprilaireClient` keeps a connection to the thermostat open and reports everything it learns through a callback. Thermostats normally listen on port 7000.
+
+```python
+import asyncio
+
+from pyaprilaire.client import AprilaireClient, AprilaireResponseError
+from pyaprilaire.const import Attribute
+
+
+def on_data(data: dict) -> None:
+    # Called with each update: decoded values keyed by `Attribute`, and the
+    # connection state (`Attribute.CONNECTED`, `STOPPED`, `RECONNECTING`).
+    print(data)
+
+
+async def main() -> None:
+    client = AprilaireClient(
+        "192.168.1.5",
+        7000,
+        on_data,
+        reconnect_interval=3600,  # reconnect every hour, see the caution below
+        retry_connection_interval=10,  # wait before reconnecting after a drop
+    )
+
+    await client.start_listen()
+
+    try:
+        status = await client.read_thermostat_status_and_wait(timeout=5)
+        print(status.get(Attribute.HEATING_EQUIPMENT_STATUS))
+    except AprilaireResponseError as error:
+        print("No answer:", error)
+
+    await client.update_setpoint(cool_setpoint=24, heat_setpoint=20)
+
+    await asyncio.sleep(5)
+
+    client.stop_listen()
+
+
+asyncio.run(main())
+```
+
+On each connection the client requests the thermostat's status, settings and identification and subscribes to change of state (COS) updates, so most values arrive through the callback without being asked for. Writes such as `update_setpoint` don't wait for an answer; the thermostat's COS update reports the new value.
+
+The `read_*_and_wait` methods return the decoded values for one request. They raise `ResponseTimeoutError` if no answer arrives in time, and `NackError` if the thermostat rejects the request; both derive from `AprilaireResponseError`. When the rejection shows the model doesn't implement the attribute at all, the error is an `UnsupportedAttributeError`, the client remembers it, and `is_attribute_supported` then returns `False` for that attribute. The model-dependent sensor reads (`read_sensor_values*`, `read_written_outdoor_temperature*`) check this and raise without asking the thermostat again.
+
 # Interactive session
 
 An interactive tool is included for talking to a device directly. It connects to a thermostat, sends commands to it, and shows every message in both its raw hex form and its decoded form.
 
 ```
 pip install pyaprilaire[cli]
-python -m pyaprilaire.cli --host 192.168.1.5
+python -m pyaprilaire.cli --host 192.168.1.5 -p 7000
 ```
 
-Installing the package also provides this as the `pyaprilaire` command. The port can be specified with `-p PORT_NUMBER`, and defaults to 7001.
+Installing the package also provides this as the `pyaprilaire` command. The port can be specified with `-p PORT_NUMBER`. It defaults to 7001, the mock server's port, so give `-p 7000` for a real thermostat.
 
 ## Sending commands
 
@@ -63,7 +111,7 @@ python -m pyaprilaire.cli --no-tui --json --output capture.ndjson
 To check whether a device is reachable and answering, without starting a session:
 
 ```
-python -m pyaprilaire.cli --host 192.168.1.5 --test-connection
+python -m pyaprilaire.cli --host 192.168.1.5 -p 7000 --test-connection
 ```
 
 It connects, asks for the MAC address and waits up to five seconds for an answer, then exits with a status of 0 if it got one and 1 if it did not, which is what a script or a health check needs. The exchange is shown, and recorded to `--output` if one is given.
@@ -73,7 +121,7 @@ It connects, asks for the MAC address and waits up to five seconds for an answer
 The line based interface takes the same commands as text, and `help` lists them. Those commands can also be read from a file with `--input`, or piped in:
 
 ```
-echo "update_mode 3" | python -m pyaprilaire.cli --host 192.168.1.5
+echo "update_mode 3" | python -m pyaprilaire.cli --host 192.168.1.5 -p 7000
 ```
 
 A line starting with `{` is read as a JSON record instead, so a script can be written as newline delimited JSON:
