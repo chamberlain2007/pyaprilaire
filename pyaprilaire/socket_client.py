@@ -31,6 +31,7 @@ class SocketClient:
         self.reconnecting = False
         self.auto_reconnecting = False
         self.cancelled = False
+        self._generation = 0
         self.reconnect_break_future: asyncio.Future | None = None
 
         self.protocol: asyncio.Protocol | None = None
@@ -59,7 +60,10 @@ class SocketClient:
                 self.auto_reconnecting = True
                 self.state_changed()
 
+                # A successful reconnect starts its own loop, and a failed
+                # one retries until it does, so this loop's work is done.
                 await self._reconnect(10)
+                break
 
     def _cancel_auto_reconnect_loop(self):
         """Cancel the loop which does periodic reconnection"""
@@ -81,62 +85,79 @@ class SocketClient:
         if self.protocol and self.protocol.transport:
             self.protocol.transport.close()
 
+    async def _connect(self, generation: int) -> bool:
+        """Open a connection for `generation`, closing it if a stop or a
+        newer connection attempt took over while dialing"""
+        protocol = self.create_protocol()
+        self.protocol = protocol
+
+        transport, _ = await asyncio.get_running_loop().create_connection(
+            lambda: protocol,
+            self.host,
+            self.port,
+        )
+
+        if generation != self._generation:
+            transport.close()
+            return False
+
+        self._connection_established()
+
+        return True
+
     async def _reconnect(self, connect_wait_period: int = 0):
         """Reconnect to the socket"""
 
         if self.stopped or self.reconnecting:
             return
 
+        generation = self._generation
         self.reconnecting = True
 
         self.state_changed()
 
         self._disconnect()
 
-        if connect_wait_period is not None and connect_wait_period > 0:
-            await asyncio.sleep(connect_wait_period)
-
-        self.protocol = self.create_protocol()
-
         try:
-            await asyncio.get_running_loop().create_connection(
-                lambda: self.protocol,
-                self.host,
-                self.port,
-            )
+            if connect_wait_period is not None and connect_wait_period > 0:
+                await asyncio.sleep(connect_wait_period)
 
-            self._connection_established()
+            if generation != self._generation:
+                return
 
-            asyncio.ensure_future(self._auto_reconnect_loop())
+            if await self._connect(generation):
+                asyncio.ensure_future(self._auto_reconnect_loop())
 
         except Exception as exc:  # pylint: disable=broad-except
             _LOGGER.error("Failed to connect to thermostat: %s", str(exc))
 
-            self.reconnecting = False
-
-            self.state_changed()
-
-            if not self.stopped:
+            if generation == self._generation and not self.stopped:
                 asyncio.ensure_future(self._reconnect(10))
+
+        finally:
+            if self.reconnecting and generation == self._generation:
+                self.reconnecting = False
+
+                self.state_changed()
 
     async def _reconnect_once(self):
         """Reconnect to the socket without reconnect loop"""
 
+        self._generation += 1
+        generation = self._generation
         self.reconnecting = True
 
         self.state_changed()
 
         self._disconnect()
 
-        self.protocol = self.create_protocol()
+        try:
+            await self._connect(generation)
+        finally:
+            if self.reconnecting and generation == self._generation:
+                self.reconnecting = False
 
-        await asyncio.get_running_loop().create_connection(
-            lambda: self.protocol,
-            self.host,
-            self.port,
-        )
-
-        self._connection_established()
+                self.state_changed()
 
     def _connection_established(self):
         """Record a newly established connection.
@@ -174,6 +195,7 @@ class SocketClient:
     def stop_listen(self):
         """Stop listening to the socket"""
 
+        self._generation += 1
         self.stopped = True
         self.connected = False
         self.reconnecting = False
