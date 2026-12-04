@@ -374,6 +374,71 @@ def test_protocol_connection_lost(protocol: _AprilaireClientProtocol):
     assert sequence is None
 
 
+async def test_protocol_connection_lost_stops_connection_tasks(
+    protocol: _AprilaireClientProtocol,
+):
+    connected = asyncio.Event()
+
+    async def connected_action():
+        connected.set()
+        await asyncio.Event().wait()
+
+    protocol.connected_action = connected_action
+
+    protocol.connection_made(Mock(asyncio.Transport))
+    await connected.wait()
+
+    tasks = set(protocol._connection_tasks)
+    assert len(tasks) == 2
+
+    protocol.connection_lost(None)
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert all(task.cancelled() for task in tasks)
+    assert not protocol._connection_tasks
+    assert protocol.data_received_callback.call_count == 1
+    assert protocol.reconnect_action.call_count == 1
+
+
+async def test_protocol_reconnects_leave_no_queue_loops(
+    protocol: _AprilaireClientProtocol,
+):
+    def queue_loops():
+        return [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_coro().__qualname__.endswith("_queue_loop")
+        ]
+
+    for _ in range(3):
+        protocol.connection_made(Mock(asyncio.Transport))
+        await asyncio.sleep(0)
+        protocol.connection_lost(None)
+        await asyncio.sleep(0)
+
+    assert not queue_loops()
+
+
+async def test_protocol_connection_lost_cancels_nack_retry(
+    protocol: _AprilaireClientProtocol,
+):
+    packet = Packet(Action.READ_REQUEST, FunctionalDomain.CONTROL, 1)
+    await protocol._send_packet(packet)
+    protocol.packet_queue.get_nowait()
+
+    protocol.data_received(
+        _nack_frame(packet.sequence, int(NackStatus.BUFFER_FULL_OR_DEVICE_BUSY))
+    )
+
+    (retry,) = protocol._connection_tasks
+
+    protocol.connection_lost(None)
+    await asyncio.gather(retry, return_exceptions=True)
+
+    assert retry.cancelled()
+    assert protocol.packet_queue.empty()
+
+
 def test_protocol_get_sequence(protocol: _AprilaireClientProtocol):
     sequence = protocol._get_sequence()
     assert sequence == 1
