@@ -46,6 +46,13 @@ UNSUPPORTED_NACK_STATUSES = frozenset(
     }
 )
 
+# NACK status codes that are a device's normal answer for an attribute it
+# lacks or can't serve right now, rather than a fault in the request. Callers
+# still get a `NackError`, so these are logged at debug rather than error.
+EXPECTED_NACK_STATUSES = UNSUPPORTED_NACK_STATUSES | {
+    NackStatus.ATTRIBUTE_NOT_AVAILABLE_TRY_LATER
+}
+
 
 class AprilaireResponseError(Exception):
     """Base class for a request failing to produce response data.
@@ -396,7 +403,8 @@ class _AprilaireClientProtocol(asyncio.Protocol):
                 asyncio.ensure_future(self._retry_packet(original_packet))
                 return
 
-        _LOGGER.error(
+        _LOGGER.log(
+            logging.DEBUG if status in EXPECTED_NACK_STATUSES else logging.ERROR,
             "Received NACK: %s, sequence=%d",
             status.name if status is not None else f"unknown status 0x{raw_status:02X}",
             packet.sequence,

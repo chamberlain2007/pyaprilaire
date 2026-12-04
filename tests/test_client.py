@@ -2535,3 +2535,28 @@ async def test_reconnect_with_delay_silent_for_auto_reconnect(
         await client._reconnect_with_delay()
 
     assert "AprilAire connection lost" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("status", "level"),
+    [
+        (NackStatus.UNKNOWN_ATTRIBUTE, logging.DEBUG),
+        (NackStatus.UNKNOWN_FUNCTIONAL_DOMAIN, logging.DEBUG),
+        (NackStatus.UNSUPPORTED_MODEL, logging.DEBUG),
+        (NackStatus.ATTRIBUTE_NOT_AVAILABLE_TRY_LATER, logging.DEBUG),
+        (NackStatus.INCORRECT_READ_DATA_LENGTH, logging.ERROR),
+        (NackStatus.VALUE_OUT_OF_RANGE, logging.ERROR),
+    ],
+)
+async def test_protocol_nack_log_level(
+    protocol: _AprilaireClientProtocol, caplog, status: NackStatus, level: int
+):
+    packet = Packet(Action.READ_REQUEST, FunctionalDomain.CONTROL, 3)
+    await protocol._send_packet(packet)
+
+    with caplog.at_level(logging.DEBUG, logger="pyaprilaire.client"):
+        protocol.data_received(_nack_frame(packet.sequence, int(status)))
+
+    (record,) = [r for r in caplog.records if "Received NACK" in r.message]
+    assert record.levelno == level
+    assert status.name in record.message
