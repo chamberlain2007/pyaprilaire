@@ -487,3 +487,34 @@ async def test_stale_dial_failure_does_not_retry(client: SocketClient):
 
     ensure_future.assert_not_called()
     assert client.reconnecting
+
+
+async def test_reconnect_once_failure_clears_reconnecting(client: SocketClient):
+    with (
+        patch(
+            "asyncio.BaseEventLoop.create_connection",
+            new=AsyncMock(side_effect=OSError("refused")),
+        ),
+        patch("pyaprilaire.socket_client.SocketClient.state_changed", new=Mock()),
+        patch(
+            "pyaprilaire.socket_client.SocketClient.create_protocol",
+            new=Mock(spec=Protocol),
+        ),
+        pytest.raises(OSError),
+    ):
+        await client._reconnect_once()
+
+    assert not client.reconnecting
+
+
+@patch_socket
+async def test_auto_reconnect_loop_hands_off_after_reconnect(client: SocketClient):
+    client.reconnect_interval = 0.01
+    await client.start_listen()
+
+    with patch(
+        "pyaprilaire.socket_client.SocketClient._reconnect", new=AsyncMock()
+    ) as reconnect:
+        await asyncio.wait_for(client._auto_reconnect_loop(), 1)
+
+    reconnect.assert_awaited_once_with(10)

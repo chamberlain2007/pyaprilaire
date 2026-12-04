@@ -60,7 +60,10 @@ class SocketClient:
                 self.auto_reconnecting = True
                 self.state_changed()
 
+                # A successful reconnect starts its own loop, and a failed
+                # one retries until it does, so this loop's work is done.
                 await self._reconnect(10)
+                break
 
     def _cancel_auto_reconnect_loop(self):
         """Cancel the loop which does periodic reconnection"""
@@ -148,7 +151,13 @@ class SocketClient:
 
         self._disconnect()
 
-        await self._connect(generation)
+        try:
+            await self._connect(generation)
+        finally:
+            if self.reconnecting and generation == self._generation:
+                self.reconnecting = False
+
+                self.state_changed()
 
     def _connection_established(self):
         """Record a newly established connection.

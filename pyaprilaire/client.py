@@ -766,17 +766,25 @@ class AprilaireClient(SocketClient):
         await super()._reconnect(self.retry_connection_interval)
 
     def create_protocol(self):
-        protocol = _AprilaireClientProtocol(
-            self.data_received,
-            connected_action=self.connection_made,
-        )
+        # Only the current connection's protocol may report data, refresh
+        # status or reconnect: one that a stop or a newer connection replaced
+        # must not mark the client unavailable or tear down its replacement.
+        protocol = _AprilaireClientProtocol(None)
+
+        async def data_received_if_current(*args):
+            if protocol is self.protocol:
+                await self.data_received(*args)
+
+        async def connection_made_if_current():
+            if protocol is self.protocol:
+                await self.connection_made()
 
         async def reconnect_if_current():
-            # A connection closed after a stop or a newer connection must
-            # not tear down whatever replaced it.
-            if protocol is self.protocol:
+            if protocol is self.protocol and not self.stopped:
                 await self._reconnect_with_delay()
 
+        protocol.data_received_callback = data_received_if_current
+        protocol.connected_action = connection_made_if_current
         protocol.reconnect_action = reconnect_if_current
 
         return protocol
