@@ -1657,6 +1657,21 @@ async def test_client_reconnect_with_delay(client: AprilaireClient):
         assert reconnect_mock.call_args[0][0] == client.retry_connection_interval
 
 
+async def test_client_protocol_reconnects_only_while_current(client: AprilaireClient):
+    current = client.create_protocol()
+    stale = client.create_protocol()
+    client.protocol = current
+    client._reconnect_with_delay = AsyncMock()
+
+    await stale.reconnect_action()
+
+    client._reconnect_with_delay.assert_not_awaited()
+
+    await current.reconnect_action()
+
+    client._reconnect_with_delay.assert_awaited_once()
+
+
 async def test_test_connection(client: AprilaireClient):
     reconnect_once_mock = AsyncMock()
 

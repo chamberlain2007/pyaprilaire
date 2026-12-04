@@ -766,11 +766,20 @@ class AprilaireClient(SocketClient):
         await super()._reconnect(self.retry_connection_interval)
 
     def create_protocol(self):
-        return _AprilaireClientProtocol(
+        protocol = _AprilaireClientProtocol(
             self.data_received,
-            self._reconnect_with_delay,
-            self.connection_made,
+            connected_action=self.connection_made,
         )
+
+        async def reconnect_if_current():
+            # A connection closed after a stop or a newer connection must
+            # not tear down whatever replaced it.
+            if protocol is self.protocol:
+                await self._reconnect_with_delay()
+
+        protocol.reconnect_action = reconnect_if_current
+
+        return protocol
 
     async def connection_made(self):
         """Called when a connection to the thermostat has been made.

@@ -17,7 +17,7 @@ def client():
 def patch_socket(func):
     async def wrapper(client, *args, **kwargs):
         state_changed_mock = Mock()
-        create_connection_mock = AsyncMock()
+        create_connection_mock = AsyncMock(return_value=(Mock(), Mock()))
         create_protocol_mock = Mock(spec=Protocol)
 
         with (
@@ -300,3 +300,190 @@ def test_connection_established_silent_for_auto_reconnect(client: SocketClient, 
     assert "AprilAire connection made" not in caplog.text
     assert client.connected
     assert not client.auto_reconnecting
+
+
+def gated_sleep(gate: asyncio.Event, sleeps: list):
+    """Hold the 10 second reconnect backoff on `gate`, leaving every other
+    sleep real"""
+    real_sleep = asyncio.sleep
+
+    async def sleep(seconds, *args, **kwargs):
+        if seconds != 10:
+            return await real_sleep(seconds, *args, **kwargs)
+
+        sleeps.append(seconds)
+        await gate.wait()
+
+    return sleep
+
+
+async def wait_until(condition):
+    for _ in range(100):
+        if condition():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("condition never became true")
+
+
+@patch_socket
+async def test_stop_during_reconnect_backoff(client: SocketClient):
+    await client.start_listen()
+
+    gate = asyncio.Event()
+    sleeps = []
+
+    with patch("asyncio.sleep", new=gated_sleep(gate, sleeps)):
+        task = asyncio.ensure_future(client._reconnect(10))
+        await wait_until(lambda: sleeps)
+
+        client.stop_listen()
+        create_connection = asyncio.BaseEventLoop.create_connection
+        create_connection.reset_mock()
+
+        gate.set()
+        await task
+
+    create_connection.assert_not_awaited()
+    assert client.stopped
+    assert not client.connected
+    assert not client.reconnecting
+
+
+@patch_socket
+async def test_restart_during_reconnect_backoff(client: SocketClient):
+    await client.start_listen()
+
+    gate = asyncio.Event()
+    sleeps = []
+
+    with patch("asyncio.sleep", new=gated_sleep(gate, sleeps)):
+        stale = asyncio.ensure_future(client._reconnect(10))
+        await wait_until(lambda: sleeps)
+
+        client.stop_listen()
+        await client.start_listen()
+        current_protocol = client.protocol
+        create_connection = asyncio.BaseEventLoop.create_connection
+        create_connection.reset_mock()
+
+        gate.set()
+        await stale
+
+    create_connection.assert_not_awaited()
+    assert client.protocol is current_protocol
+    assert client.connected
+    assert not client.reconnecting
+
+
+@patch_socket
+async def test_start_listen_once_during_reconnect_backoff(client: SocketClient):
+    await client.start_listen()
+
+    gate = asyncio.Event()
+    sleeps = []
+
+    with patch("asyncio.sleep", new=gated_sleep(gate, sleeps)):
+        stale = asyncio.ensure_future(client._reconnect(10))
+        await wait_until(lambda: sleeps)
+
+        await client.start_listen_once()
+        current_protocol = client.protocol
+        create_connection = asyncio.BaseEventLoop.create_connection
+        create_connection.reset_mock()
+
+        gate.set()
+        await stale
+
+    create_connection.assert_not_awaited()
+    assert client.protocol is current_protocol
+    assert client.connected
+
+
+@patch_socket
+async def test_cancel_during_reconnect_backoff(client: SocketClient):
+    await client.start_listen()
+
+    gate = asyncio.Event()
+    sleeps = []
+
+    with patch("asyncio.sleep", new=gated_sleep(gate, sleeps)):
+        task = asyncio.ensure_future(client._reconnect(10))
+        await wait_until(lambda: sleeps)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert not client.stopped
+    assert not client.reconnecting
+
+    await client._reconnect()
+
+    assert client.connected
+
+
+async def test_stop_during_dial(client: SocketClient):
+    dialing = asyncio.Event()
+    release = asyncio.Event()
+    transport = Mock()
+
+    async def create_connection(*args, **kwargs):  # pylint: disable=unused-argument
+        dialing.set()
+        await release.wait()
+        return transport, Mock()
+
+    with (
+        patch("asyncio.BaseEventLoop.create_connection", new=create_connection),
+        patch("pyaprilaire.socket_client.SocketClient.state_changed", new=Mock()),
+        patch(
+            "pyaprilaire.socket_client.SocketClient.create_protocol",
+            new=Mock(spec=Protocol),
+        ),
+        patch("asyncio.ensure_future") as ensure_future,
+    ):
+        client.stopped = False
+        task = asyncio.get_running_loop().create_task(client._reconnect())
+        await dialing.wait()
+
+        client.stop_listen()
+        release.set()
+        await task
+
+    transport.close.assert_called_once()
+    ensure_future.assert_not_called()
+    assert client.stopped
+    assert not client.connected
+    assert not client.reconnecting
+
+
+async def test_stale_dial_failure_does_not_retry(client: SocketClient):
+    dialing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def create_connection(*args, **kwargs):  # pylint: disable=unused-argument
+        dialing.set()
+        await release.wait()
+        raise OSError("Test failure")
+
+    with (
+        patch("asyncio.BaseEventLoop.create_connection", new=create_connection),
+        patch("pyaprilaire.socket_client.SocketClient.state_changed", new=Mock()),
+        patch(
+            "pyaprilaire.socket_client.SocketClient.create_protocol",
+            new=Mock(spec=Protocol),
+        ),
+    ):
+        client.stopped = False
+        task = asyncio.get_running_loop().create_task(client._reconnect())
+        await dialing.wait()
+
+        client.stop_listen()
+        client.stopped = False
+        client.reconnecting = True
+
+        with patch("asyncio.ensure_future") as ensure_future:
+            release.set()
+            await task
+
+    ensure_future.assert_not_called()
+    assert client.reconnecting
