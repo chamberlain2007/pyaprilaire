@@ -34,7 +34,7 @@ lexid==2021.1006
     # via bumpver
 linkify-it-py==2.2.0
     # via markdown-it-py
-markdown-it-py[linkify]==4.2.0
+markdown-it-py[linkify]==4.3.0
     # via
     #   mdit-py-plugins
     #   rich
