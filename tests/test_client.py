@@ -10,7 +10,6 @@ from pyaprilaire.client import (
     COS_SUBSCRIPTIONS,
     COS_SUBSCRIPTIONS_READ_TIMEOUT,
     DEFAULT_COS_SUBSCRIPTIONS,
-    EXPECTED_NACK_STATUSES,
     THERMOSTAT_NAME_ATTRIBUTES,
     AprilaireClient,
     AprilaireResponseError,
@@ -2568,7 +2567,15 @@ async def test_protocol_connect_read_nack_log_level(
     assert status.name in record.message
 
 
-@pytest.mark.parametrize("status", sorted(EXPECTED_NACK_STATUSES))
+@pytest.mark.parametrize(
+    "status",
+    [
+        NackStatus.UNKNOWN_FUNCTIONAL_DOMAIN,
+        NackStatus.UNKNOWN_ATTRIBUTE,
+        NackStatus.UNSUPPORTED_MODEL,
+        NackStatus.ATTRIBUTE_NOT_AVAILABLE_TRY_LATER,
+    ],
+)
 async def test_protocol_caller_read_nack_logged_as_error(
     protocol: _AprilaireClientProtocol, caplog, status: NackStatus
 ):
