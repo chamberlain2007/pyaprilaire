@@ -4,6 +4,7 @@ import asyncio
 import logging
 import random
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any
 
 from .const import QUEUE_FREQUENCY, Action, Attribute, FunctionalDomain, NackStatus
@@ -45,6 +46,22 @@ UNSUPPORTED_NACK_STATUSES = frozenset(
         NackStatus.UNSUPPORTED_MODEL,
     }
 )
+
+# NACK status codes that are a device's normal answer to a read of an
+# attribute it lacks or can't serve right now. Only a NACK answering one of
+# the client's own connect-time reads (see `_CONNECT_READ`) with one of these
+# is logged at debug: the waiter still gets its `NackError`, and an attribute
+# proved unsupported is logged once at warning. A NACK of any read or write a
+# caller sends stays at error.
+EXPECTED_NACK_STATUSES = UNSUPPORTED_NACK_STATUSES | {
+    NackStatus.ATTRIBUTE_NOT_AVAILABLE_TRY_LATER
+}
+
+# True while `AprilaireClient._update_status` sends the reads it makes on
+# every connection, so `_send_packet` can mark those requests as the
+# library's own. A context variable, so a caller's request sent concurrently
+# from another task is not marked.
+_CONNECT_READ: ContextVar[bool] = ContextVar("_CONNECT_READ", default=False)
 
 
 class AprilaireResponseError(Exception):
@@ -225,6 +242,10 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         # `_get_sequence` cycling sequence numbers through 0-127.
         self._in_flight_requests: dict[int, tuple[Packet, int]] = {}
 
+        # Sequence numbers of in-flight requests sent by the client's own
+        # connect-time reads (see `_CONNECT_READ`).
+        self._connect_read_sequences: set[int] = set()
+
         self._receive_buffer = bytearray()
 
     def _get_sequence(self):
@@ -239,6 +260,11 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         packet.sequence = self._get_sequence()
 
         self._in_flight_requests[packet.sequence] = (packet, 0)
+
+        if _CONNECT_READ.get():
+            self._connect_read_sequences.add(packet.sequence)
+        else:
+            self._connect_read_sequences.discard(packet.sequence)
 
         await self.packet_queue.put(packet)
 
@@ -338,6 +364,7 @@ class _AprilaireClientProtocol(asyncio.Protocol):
             # A non-NACK response means the request sharing its sequence
             # number succeeded.
             self._in_flight_requests.pop(packet.sequence, None)
+            self._connect_read_sequences.discard(packet.sequence)
 
             if (
                 packet.action == Action.COS
@@ -396,7 +423,18 @@ class _AprilaireClientProtocol(asyncio.Protocol):
                 asyncio.ensure_future(self._retry_packet(original_packet))
                 return
 
-        _LOGGER.error(
+        connect_read = packet.sequence in self._connect_read_sequences
+        self._connect_read_sequences.discard(packet.sequence)
+
+        expected = (
+            status in EXPECTED_NACK_STATUSES
+            and connect_read
+            and in_flight is not None
+            and in_flight[0].action == Action.READ_REQUEST
+        )
+
+        _LOGGER.log(
+            logging.DEBUG if expected else logging.ERROR,
             "Received NACK: %s, sequence=%d",
             status.name if status is not None else f"unknown status 0x{raw_status:02X}",
             packet.sequence,
@@ -789,6 +827,15 @@ class AprilaireClient(SocketClient):
         """
         await asyncio.sleep(2)
 
+        token = _CONNECT_READ.set(True)
+
+        try:
+            await self._send_connect_reads()
+        finally:
+            _CONNECT_READ.reset(token)
+
+    async def _send_connect_reads(self):
+        """The requests `_update_status` sends on each connection."""
         await self.read_mac_address()
         await self.read_thermostat_status()
         await self.read_iaq_status()  # spec Appendix J.13
@@ -910,6 +957,14 @@ class AprilaireClient(SocketClient):
             return nack_error
 
         key = (functional_domain, attribute)
+
+        if key not in self.unsupported_attributes:
+            _LOGGER.warning(
+                "Thermostat does not support %s %d (%s); not requesting it again",
+                functional_domain.name,
+                attribute,
+                nack_error.status.name,
+            )
 
         unsupported_error = UnsupportedAttributeError(
             nack_error.status, nack_error.raw_status
