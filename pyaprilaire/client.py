@@ -13,10 +13,13 @@ from .socket_client import SocketClient
 
 _LOGGER = logging.getLogger(__name__)
 
-# Spec section F: CNT is 2 bytes, so a complete frame is at most CNT + 5
-# (REV, SEQ, CNT high/low, PAYLOAD, CRC) bytes. A buffer past this holds no
-# complete frame and never will.
-MAX_BUFFER_SIZE = 65535 + 5
+# Spec section F allows CNT up to 0xFFFF, but the longest defined payload is
+# 107 bytes (1.2 Contractor Information), so a nonzero CNT high byte means
+# lost frame boundaries.
+MAX_FRAME_LENGTH = 255 + 5
+
+# Spec sections G and H.5: the shortest payload is a NACK's, 2 bytes.
+MIN_FRAME_LENGTH = 2 + 5
 
 # Spec section H.5 "Action in Case of NACK": the only status codes whose
 # action is to retry rather than to clear the transaction from the queue.
@@ -247,6 +250,8 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         self._connect_read_sequences: set[int] = set()
 
         self._receive_buffer = bytearray()
+        self._resyncing = False
+        self._skipped = 0
 
         # Tasks that only make sense while this connection is up, cancelled
         # by `connection_lost`.
@@ -330,6 +335,8 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         self._empty_packet_queue()
 
         self._receive_buffer = bytearray()
+        self._resyncing = False
+        self._skipped = 0
 
         self._start_connection_task(self._queue_loop())
 
@@ -340,25 +347,95 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         """Buffer newly-received bytes and parse whatever complete frames
         that leaves available.
 
-        A single TCP read can contain several frames, or only part of one, so
-        a trailing partial frame stays buffered for the next call.
+        A trailing partial frame stays buffered for the next call. After a
+        corrupt frame, bytes are skipped until a frame that decodes.
         """
-        self._receive_buffer.extend(data)
+        buffer = self._receive_buffer
+        buffer.extend(data)
+        frames: list[bytes] = []
 
-        parseable_length = Packet.get_parseable_length(self._receive_buffer)
+        while len(buffer) >= 4:
+            frame_length = self._frame_length(buffer, 0)
 
-        if parseable_length == 0:
-            if len(self._receive_buffer) > MAX_BUFFER_SIZE:  # pragma: no cover
-                # Unreachable while get_parseable_length always finds a
-                # frame boundary in a buffer this long.
-                self._receive_buffer = bytearray()
+            if frame_length is None:
+                self._skip(1)
+                continue
 
-            return []
+            if len(buffer) < frame_length:
+                start = self._find_frame(buffer) if self._resyncing else None
 
-        parseable_data = bytes(self._receive_buffer[:parseable_length])
-        del self._receive_buffer[:parseable_length]
+                if start is None:
+                    break
 
-        return list(Packet.parse(parseable_data))
+                self._skip(start)
+                continue
+
+            frame = bytes(buffer[:frame_length])
+
+            if not self._is_frame(frame, strict=self._resyncing):
+                self._skip(1)
+                continue
+
+            del buffer[:frame_length]
+            frames.append(frame)
+
+            if self._resyncing:
+                _LOGGER.debug("Resynced after skipping %d bytes", self._skipped)
+                self._resyncing = False
+
+        return [packet for frame in frames for packet in Packet.parse(frame)]
+
+    def _skip(self, count: int) -> None:
+        """Drop `count` bytes from the receive buffer while resyncing"""
+        if not self._resyncing:
+            _LOGGER.warning("Skipping received data that isn't a valid frame")
+            self._resyncing = True
+            self._skipped = 0
+
+        del self._receive_buffer[:count]
+        self._skipped += count
+
+    @staticmethod
+    def _frame_length(buffer: bytearray, start: int) -> int | None:
+        """Return the length the header at `start` claims, or None if no
+        frame can be that long"""
+        frame_length = (buffer[start + 2] << 8 | buffer[start + 3]) + 5
+
+        if MIN_FRAME_LENGTH <= frame_length <= MAX_FRAME_LENGTH:
+            return frame_length
+
+        return None
+
+    @staticmethod
+    def _is_frame(frame: bytes, strict: bool) -> bool:
+        """Return whether `frame` has a valid CRC and, if `strict`, also
+        revision 1 and a payload that decodes"""
+        if not Packet._verify_crc(frame[:-1], frame[-1]):
+            return False
+
+        # Section F allows REV 1-255, but only 1 is used, so a resync
+        # deliberately ends on revision 1 alone.
+        return not strict or (
+            frame[0] == 1 and Packet._parse_frame(frame).error is None
+        )
+
+    @classmethod
+    def _find_frame(cls, buffer: bytearray) -> int | None:
+        """Return where the first complete, decodable frame after the start
+        of `buffer` begins, or None"""
+        for start in range(1, len(buffer) - MIN_FRAME_LENGTH + 1):
+            frame_length = cls._frame_length(buffer, start)
+
+            if (
+                frame_length is not None
+                and len(buffer) >= start + frame_length
+                and cls._is_frame(
+                    bytes(buffer[start : start + frame_length]), strict=True
+                )
+            ):
+                return start
+
+        return None
 
     def data_received(self, data: bytes) -> None:
         """Called when data has been received from the socket"""
@@ -494,6 +571,8 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         self.transport = None
 
         self._receive_buffer = bytearray()
+        self._resyncing = False
+        self._skipped = 0
 
         for task in self._connection_tasks:
             task.cancel()
@@ -823,11 +902,32 @@ class AprilaireClient(SocketClient):
         await super()._reconnect(self.retry_connection_interval)
 
     def create_protocol(self):
-        return _AprilaireClientProtocol(
-            self.data_received,
-            self._reconnect_with_delay,
-            self.connection_made,
-        )
+        # Only the current connection's protocol may report data, refresh
+        # status or reconnect: one that a stop or a newer connection replaced
+        # must not mark the client unavailable or tear down its replacement.
+        protocol = self._new_protocol()
+
+        async def data_received_if_current(*args):
+            if protocol is self.protocol:
+                await self.data_received(*args)
+
+        async def connection_made_if_current():
+            if protocol is self.protocol:
+                await self.connection_made()
+
+        async def reconnect_if_current():
+            if protocol is self.protocol and not self.stopped:
+                await self._reconnect_with_delay()
+
+        protocol.data_received_callback = data_received_if_current
+        protocol.connected_action = connection_made_if_current
+        protocol.reconnect_action = reconnect_if_current
+
+        return protocol
+
+    def _new_protocol(self) -> _AprilaireClientProtocol:
+        """Return a protocol for `create_protocol` to wire to the client"""
+        return _AprilaireClientProtocol(None)
 
     async def connection_made(self):
         """Called when a connection to the thermostat has been made.
