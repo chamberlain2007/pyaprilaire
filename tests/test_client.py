@@ -370,10 +370,31 @@ def test_protocol_data_received_bad_crc_drops_one_frame(
     with caplog.at_level(logging.DEBUG, logger="pyaprilaire.client"):
         protocol.data_received(bad + _CONTROL_FRAME * 2)
 
-    # A frame whose length leads to the next header is dropped whole.
     _assert_control_frames(protocol, 2)
     assert not protocol._resyncing
     assert "Resynced after skipping 12 bytes" in caplog.text
+
+
+def test_protocol_data_received_bad_cnt_keeps_following_frames(
+    protocol: _AprilaireClientProtocol,
+):
+    # CNT corrupted from 7 to 23 spans the sensor frame and lands on the
+    # next control header, so trusting it would drop the sensor frame.
+    bad = _CONTROL_FRAME[:3] + bytes([23]) + _CONTROL_FRAME[4:]
+    sensor = [1, 1, 0, 11, Action.COS, FunctionalDomain.SENSORS, 2]
+    sensor += [0, 22, 0, 0, 0, 40, 0, 0]
+    sensor_frame = bytes(sensor + [Packet._generate_crc(sensor)])
+
+    protocol.data_received(bad + sensor_frame + _CONTROL_FRAME * 2)
+
+    calls = protocol.data_received_callback.call_args_list
+
+    assert len(calls) == 3
+    assert calls[0][0][:2] == (FunctionalDomain.SENSORS, 2)
+    assert calls[1:] == [calls[1]] * 2
+    assert calls[1][0][:2] == (FunctionalDomain.CONTROL, 1)
+    assert protocol._receive_buffer == bytearray()
+    assert not protocol._resyncing
 
 
 def test_protocol_data_received_resync_ignores_undecodable_frame(

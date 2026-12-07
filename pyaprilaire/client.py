@@ -12,8 +12,9 @@ from .socket_client import SocketClient
 
 _LOGGER = logging.getLogger(__name__)
 
-# Spec section F allows CNT up to 0xFFFF, but no MAPPING payload exceeds 47
-# bytes, so a CNT high byte other than 0 means lost frame boundaries.
+# Spec section F allows CNT up to 0xFFFF, but the longest defined payload is
+# 107 bytes (1.2 Contractor Information), so a nonzero CNT high byte means
+# lost frame boundaries.
 MAX_FRAME_LENGTH = 255 + 5
 
 # Spec section F: the shortest frame is a NACK, CNT 2.
@@ -330,9 +331,7 @@ class _AprilaireClientProtocol(asyncio.Protocol):
             frame = bytes(buffer[:frame_length])
 
             if not self._is_frame(frame, strict=self._resyncing):
-                # Trust CNT when it leads to another header.
-                whole = not self._resyncing and self._is_header(buffer, frame_length)
-                self._skip(frame_length if whole else 1)
+                self._skip(1)
                 continue
 
             del buffer[:frame_length]
@@ -364,15 +363,6 @@ class _AprilaireClientProtocol(asyncio.Protocol):
             return frame_length
 
         return None
-
-    @classmethod
-    def _is_header(cls, buffer: bytearray, start: int) -> bool:
-        """Return whether a plausible frame header starts at `start`"""
-        return (
-            len(buffer) >= start + 4
-            and buffer[start] == 1
-            and cls._frame_length(buffer, start) is not None
-        )
 
     @staticmethod
     def _is_frame(frame: bytes, strict: bool) -> bool:
