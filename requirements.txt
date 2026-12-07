@@ -22,7 +22,7 @@ crc==8.0.0
     # via pyaprilaire (pyproject.toml)
 distlib==0.4.3
     # via virtualenv
-filelock==4.1.1
+filelock==4.3.2
     # via
     #   python-discovery
     #   virtualenv
@@ -34,7 +34,7 @@ lexid==2021.1006
     # via bumpver
 linkify-it-py==2.2.0
     # via markdown-it-py
-markdown-it-py[linkify]==4.2.0
+markdown-it-py[linkify]==4.3.0
     # via
     #   mdit-py-plugins
     #   rich
@@ -43,7 +43,7 @@ mdit-py-plugins==0.6.1
     # via textual
 mdurl==0.1.2
     # via markdown-it-py
-nodeenv==1.11.0
+nodeenv==1.12.0
     # via pre-commit
 packaging==26.3
     # via
@@ -75,7 +75,7 @@ pytest==9.1.1
     # via
     #   pytest-asyncio
     #   pytest-cov
-pytest-asyncio==1.4.0
+pytest-asyncio==1.5.0
     # via pyaprilaire (pyproject.toml)
 pytest-cov==7.1.0
     # via pyaprilaire (pyproject.toml)
