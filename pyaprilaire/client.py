@@ -248,6 +248,22 @@ class _AprilaireClientProtocol(asyncio.Protocol):
 
         self._receive_buffer = bytearray()
 
+        # Tasks that only make sense while this connection is up, cancelled
+        # by `connection_lost`.
+        self._connection_tasks: set[asyncio.Future] = set()
+
+    def _start_connection_task(self, coroutine) -> None:
+        """Run `coroutine` until it finishes or the connection is lost"""
+        task = asyncio.ensure_future(coroutine)
+        self._connection_tasks.add(task)
+        task.add_done_callback(self._connection_task_done)
+
+    def _connection_task_done(self, task: asyncio.Future) -> None:
+        self._connection_tasks.discard(task)
+
+        if not task.cancelled() and (exception := task.exception()) is not None:
+            _LOGGER.error("Connection task failed", exc_info=exception)
+
     def _get_sequence(self):
         self.sequence = (self.sequence + 1) % 128
 
@@ -315,10 +331,10 @@ class _AprilaireClientProtocol(asyncio.Protocol):
 
         self._receive_buffer = bytearray()
 
-        asyncio.ensure_future(self._queue_loop())
+        self._start_connection_task(self._queue_loop())
 
         if self.connected_action:
-            asyncio.ensure_future(self.connected_action())
+            self._start_connection_task(self.connected_action())
 
     def _parse_received_data(self, data: bytes) -> list[Packet]:
         """Buffer newly-received bytes and parse whatever complete frames
@@ -420,7 +436,7 @@ class _AprilaireClientProtocol(asyncio.Protocol):
                     retry_count + 1,
                 )
 
-                asyncio.ensure_future(self._retry_packet(original_packet))
+                self._start_connection_task(self._retry_packet(original_packet))
                 return
 
         connect_read = packet.sequence in self._connect_read_sequences
@@ -478,6 +494,9 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         self.transport = None
 
         self._receive_buffer = bytearray()
+
+        for task in self._connection_tasks:
+            task.cancel()
 
         if self.reconnect_action:
             asyncio.ensure_future(self.reconnect_action())
