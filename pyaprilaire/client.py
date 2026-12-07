@@ -277,7 +277,11 @@ class _AprilaireClientProtocol(asyncio.Protocol):
     def _connection_task_done(self, task: asyncio.Future) -> None:
         self._connection_tasks.discard(task)
 
-        if not task.cancelled() and (exception := task.exception()) is not None:
+        # A wait failed by the connection closing is a normal end, not a failure.
+        if task.cancelled() or isinstance(task.exception(), ConnectionLostError):
+            return
+
+        if (exception := task.exception()) is not None:
             _LOGGER.error("Connection task failed", exc_info=exception)
 
     def _get_sequence(self):

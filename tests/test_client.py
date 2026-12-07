@@ -3199,3 +3199,37 @@ async def test_client_old_wait_not_resolved_on_new_connection(
 def test_connection_lost_error_is_response_error():
     assert issubclass(ConnectionLostError, AprilaireResponseError)
     assert not issubclass(ConnectionLostError, ResponseTimeoutError)
+
+
+async def test_client_stop_listen_during_startup_logs_no_error(
+    client: AprilaireClient, caplog, monkeypatch
+):
+    # Stopping while `_update_status` waits in `configure_cos` fails that
+    # wait; the startup task must end quietly rather than log an error.
+    sleep = asyncio.sleep
+
+    async def no_delay(_delay, *args, **kwargs):
+        await sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", no_delay)
+
+    protocol = _connect_client(client)
+
+    with caplog.at_level(logging.ERROR, logger="pyaprilaire.client"):
+        protocol.connection_made(Mock(asyncio.Transport))
+        tasks = set(protocol._connection_tasks)
+
+        async def cos_read_pending():
+            while (FunctionalDomain.STATUS, 1) not in client.futures:
+                await sleep(0)
+
+        await asyncio.wait_for(cos_read_pending(), 1)
+
+        client.stop_listen()
+        # A real transport reports `connection_lost` on a later loop turn.
+        await sleep(0)
+        protocol.connection_lost(None)
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert "Connection task failed" not in caplog.text
+    assert not protocol._connection_tasks
