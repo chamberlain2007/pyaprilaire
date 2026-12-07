@@ -264,13 +264,8 @@ class _DebugClient(AprilaireClient):
         self.session = session
         self.auto_status = auto_status
 
-    def create_protocol(self):
-        return _DebugProtocol(
-            self.session,
-            self.data_received,
-            self._reconnect_with_delay,
-            self.connection_made,
-        )
+    def _new_protocol(self):
+        return _DebugProtocol(self.session, None)
 
     async def _update_status(self):
         if self.auto_status:
