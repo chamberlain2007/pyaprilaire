@@ -54,7 +54,8 @@ class AprilaireResponseError(Exception):
     """Base class for a request failing to produce response data.
 
     The subclasses say why: `ResponseTimeoutError` for nothing coming back
-    in time, `NackError` for the thermostat rejecting the request.
+    in time, `NackError` for the thermostat rejecting the request,
+    `ConnectionLostError` for the connection closing first.
     """
 
 
@@ -95,6 +96,14 @@ class UnsupportedThermostatNameError(UnsupportedAttributeError):
 
     It carries the status of the NACK that refused the last of them.
     """
+
+
+class ConnectionLostError(AprilaireResponseError):
+    """Raised for a pending request whose connection was lost, or whose
+    client was stopped, before a response arrived"""
+
+    def __init__(self) -> None:
+        super().__init__("Connection lost before a response arrived")
 
 
 class ResponseTimeoutError(AprilaireResponseError):
@@ -215,6 +224,10 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         # owning client can run its own request sequence on a fresh
         # connection. `None` means connecting only starts the queue loop.
         self.connected_action = connected_action
+
+        # Called first in `connection_lost`, so the owning client can fail
+        # requests sent on this connection.
+        self.connection_lost_action: Callable[[], None] | None = None
 
         self.transport: asyncio.Transport | None = None
 
@@ -523,6 +536,9 @@ class _AprilaireClientProtocol(asyncio.Protocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         """Called when the connection to the socket has been lost"""
+        if self.connection_lost_action:
+            self.connection_lost_action()
+
         if self.data_received_callback:
             asyncio.ensure_future(
                 self.data_received_callback(
@@ -877,15 +893,43 @@ class AprilaireClient(SocketClient):
             if protocol is self.protocol:
                 await self.connection_made()
 
+        def connection_lost_if_current():
+            if protocol is self.protocol:
+                self._fail_pending_waits()
+
         async def reconnect_if_current():
             if protocol is self.protocol and not self.stopped:
                 await self._reconnect_with_delay()
 
         protocol.data_received_callback = data_received_if_current
         protocol.connected_action = connection_made_if_current
+        protocol.connection_lost_action = connection_lost_if_current
         protocol.reconnect_action = reconnect_if_current
 
         return protocol
+
+    def stop_listen(self):
+        """Stop listening, failing every pending wait"""
+        super().stop_listen()
+
+        self._fail_pending_waits()
+
+    def _disconnect(self):
+        """Disconnect, failing the waits of the connection it closes"""
+        if self.protocol and self.protocol.transport:
+            self._fail_pending_waits()
+
+        super()._disconnect()
+
+    def _fail_pending_waits(self):
+        """Fail every pending `wait_for_response` with `ConnectionLostError`,
+        so none can be resolved by a response on a later connection"""
+        pending, self.futures = self.futures, {}
+
+        for entries in pending.values():
+            for future, _ in entries:
+                if not future.done():
+                    future.set_exception(ConnectionLostError())
 
     def _new_protocol(self) -> _AprilaireClientProtocol:
         """Return a protocol for `create_protocol` to wire to the client"""
@@ -1133,8 +1177,9 @@ class AprilaireClient(SocketClient):
         caused it, including an unsolicited COS (spec section H.4).
 
         Returns the response data, or raises `ResponseTimeoutError` if none
-        arrived within `timeout` and `NackError` if the request was
-        terminally NACKed.
+        arrived within `timeout`, `NackError` if the request was terminally
+        NACKed and `ConnectionLostError` if the connection was lost or the
+        client stopped first.
         """
 
         loop = asyncio.get_running_loop()
