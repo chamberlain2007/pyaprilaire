@@ -1201,12 +1201,15 @@ async def test_client_read_cos_subscriptions_and_wait(
     )
 
 
-def test_client_create_protocol_wires_connection_made(client: AprilaireClient):
+async def test_client_create_protocol_wires_connection_made(client: AprilaireClient):
     # The protocol only knows how to send and receive packets; which
     # requests a fresh connection should make is the client's business.
-    created_protocol = client.create_protocol()
+    client.connection_made = AsyncMock()
+    client.protocol = client.create_protocol()
 
-    assert created_protocol.connected_action == client.connection_made
+    await client.protocol.connected_action()
+
+    client.connection_made.assert_awaited_once()
 
 
 async def test_client_connection_made_updates_status(client: AprilaireClient):
@@ -1740,6 +1743,41 @@ async def test_client_reconnect_with_delay(client: AprilaireClient):
 
         assert reconnect_mock.call_count == 1
         assert reconnect_mock.call_args[0][0] == client.retry_connection_interval
+
+
+async def test_client_protocol_talks_to_client_only_while_current(
+    client: AprilaireClient,
+):
+    client.stopped = False
+    current = client.create_protocol()
+    stale = client.create_protocol()
+    client.protocol = current
+    client.data_received = AsyncMock()
+    client.connection_made = AsyncMock()
+    client._reconnect_with_delay = AsyncMock()
+
+    for protocol in (stale, current):
+        await protocol.data_received_callback(
+            FunctionalDomain.NONE, 0, {Attribute.AVAILABLE: False}, None
+        )
+        await protocol.connected_action()
+        await protocol.reconnect_action()
+
+    client.data_received.assert_awaited_once()
+    client.connection_made.assert_awaited_once()
+    client._reconnect_with_delay.assert_awaited_once()
+
+
+async def test_client_protocol_does_not_reconnect_after_stop(
+    client: AprilaireClient,
+):
+    client.protocol = client.create_protocol()
+    client.stopped = True
+    client._reconnect_with_delay = AsyncMock()
+
+    await client.protocol.reconnect_action()
+
+    client._reconnect_with_delay.assert_not_awaited()
 
 
 async def test_test_connection(client: AprilaireClient):
