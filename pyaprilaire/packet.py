@@ -17,7 +17,8 @@ crc_calculator = Calculator(
         final_xor_value=0,
         reverse_input=False,
         reverse_output=False,
-    )
+    ),
+    optimized=True,
 )
 
 
