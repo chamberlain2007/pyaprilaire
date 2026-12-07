@@ -17,7 +17,7 @@ _LOGGER = logging.getLogger(__name__)
 # lost frame boundaries.
 MAX_FRAME_LENGTH = 255 + 5
 
-# Spec section F: the shortest frame is a NACK, CNT 2.
+# Spec sections G and H.5: the shortest payload is a NACK's, 2 bytes.
 MIN_FRAME_LENGTH = 2 + 5
 
 # Spec section H.5 "Action in Case of NACK": the only status codes whose
@@ -387,6 +387,8 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         if not Packet._verify_crc(frame[:-1], frame[-1]):
             return False
 
+        # Section F allows REV 1-255, but only 1 is used, so a resync
+        # deliberately ends on revision 1 alone.
         return not strict or (
             frame[0] == 1 and Packet._parse_frame(frame).error is None
         )

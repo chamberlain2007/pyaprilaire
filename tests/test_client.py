@@ -397,6 +397,27 @@ def test_protocol_data_received_bad_cnt_keeps_following_frames(
     assert not protocol._resyncing
 
 
+def test_protocol_data_received_raised_cnt_waits_then_resyncs(
+    protocol: _AprilaireClientProtocol,
+):
+    # CNT corrupted from 7 to 135 holds delivery until 140 bytes arrive.
+    bad = _CONTROL_FRAME[:3] + bytes([135]) + _CONTROL_FRAME[4:]
+
+    protocol.data_received(bad)
+
+    for _ in range(10):
+        protocol.data_received(_CONTROL_FRAME)
+
+    assert protocol.data_received_callback.call_count == 0
+    assert not protocol._resyncing
+
+    protocol.data_received(_CONTROL_FRAME)
+
+    _assert_control_frames(protocol, 11)
+    assert protocol._receive_buffer == bytearray()
+    assert not protocol._resyncing
+
+
 def test_protocol_data_received_resync_ignores_undecodable_frame(
     protocol: _AprilaireClientProtocol,
 ):
