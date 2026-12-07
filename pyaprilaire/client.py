@@ -50,20 +50,21 @@ UNSUPPORTED_NACK_STATUSES = frozenset(
     }
 )
 
-# NACK status codes that are a device's normal answer to a read of an
-# attribute it lacks or can't serve right now. Only a NACK answering one of
-# the client's own connect-time reads (see `_CONNECT_READ`) with one of these
-# is logged at debug: the waiter still gets its `NackError`, and an attribute
-# proved unsupported is logged once at warning. A NACK of any read or write a
-# caller sends stays at error.
-EXPECTED_NACK_STATUSES = UNSUPPORTED_NACK_STATUSES | {
-    NackStatus.ATTRIBUTE_NOT_AVAILABLE_TRY_LATER
-}
+# Reads the client sends itself that a device may lack. A final NACK of one
+# is logged at warning rather than error.
+OPTIONAL_CONNECT_READS = frozenset(
+    {
+        (FunctionalDomain.CONTROL, 3),
+        (FunctionalDomain.CONTROL, 4),
+        (FunctionalDomain.SENSORS, 1),
+        (FunctionalDomain.SENSORS, 4),
+        (FunctionalDomain.IDENTIFICATION, 4),
+        (FunctionalDomain.IDENTIFICATION, 5),
+    }
+)
 
-# True while `AprilaireClient._update_status` sends the reads it makes on
-# every connection, so `_send_packet` can mark those requests as the
-# library's own. A context variable, so a caller's request sent concurrently
-# from another task is not marked.
+# Set while the client sends its own reads, so a caller's concurrent request
+# from another task isn't marked as one.
 _CONNECT_READ: ContextVar[bool] = ContextVar("_CONNECT_READ", default=False)
 
 
@@ -243,11 +244,8 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         # NACK retry count, so `_handle_nack` can attribute a NACK back to
         # the request that caused it. Bounded at 128 entries by
         # `_get_sequence` cycling sequence numbers through 0-127.
-        self._in_flight_requests: dict[int, tuple[Packet, int]] = {}
-
-        # Sequence numbers of in-flight requests sent by the client's own
-        # connect-time reads (see `_CONNECT_READ`).
-        self._connect_read_sequences: set[int] = set()
+        # Each entry also records whether the client sent the read itself.
+        self._in_flight_requests: dict[int, tuple[Packet, int, bool]] = {}
 
         self._receive_buffer = bytearray()
         self._resyncing = False
@@ -280,12 +278,9 @@ class _AprilaireClientProtocol(asyncio.Protocol):
 
         packet.sequence = self._get_sequence()
 
-        self._in_flight_requests[packet.sequence] = (packet, 0)
+        connect_read = _CONNECT_READ.get() and packet.action == Action.READ_REQUEST
 
-        if _CONNECT_READ.get():
-            self._connect_read_sequences.add(packet.sequence)
-        else:
-            self._connect_read_sequences.discard(packet.sequence)
+        self._in_flight_requests[packet.sequence] = (packet, 0, connect_read)
 
         await self.packet_queue.put(packet)
 
@@ -457,7 +452,6 @@ class _AprilaireClientProtocol(asyncio.Protocol):
             # A non-NACK response means the request sharing its sequence
             # number succeeded.
             self._in_flight_requests.pop(packet.sequence, None)
-            self._connect_read_sequences.discard(packet.sequence)
 
             if (
                 packet.action == Action.COS
@@ -494,49 +488,55 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         except ValueError:
             status = None
 
-        in_flight = self._in_flight_requests.pop(packet.sequence, None)
-
-        if in_flight is not None:
-            original_packet, retry_count = in_flight
-
-            if status in RETRYABLE_NACK_STATUSES and retry_count < MAX_NACK_RETRIES:
-                _LOGGER.error(
-                    "Received NACK: %s, sequence=%d - retrying (%d/%d)",
-                    status.name,
-                    packet.sequence,
-                    retry_count + 1,
-                    MAX_NACK_RETRIES,
-                )
-
-                self._in_flight_requests[packet.sequence] = (
-                    original_packet,
-                    retry_count + 1,
-                )
-
-                self._start_connection_task(self._retry_packet(original_packet))
-                return
-
-        connect_read = packet.sequence in self._connect_read_sequences
-        self._connect_read_sequences.discard(packet.sequence)
-
-        expected = (
-            status in EXPECTED_NACK_STATUSES
-            and connect_read
-            and in_flight is not None
-            and in_flight[0].action == Action.READ_REQUEST
+        status_name = (
+            status.name if status is not None else f"unknown status 0x{raw_status:02X}"
         )
 
+        in_flight = self._in_flight_requests.pop(packet.sequence, None)
+
+        if in_flight is None:
+            _LOGGER.error(
+                "Received NACK: %s, sequence=%d", status_name, packet.sequence
+            )
+            return
+
+        original_packet, retry_count, connect_read = in_flight
+        request = (original_packet.functional_domain, original_packet.attribute)
+
+        if status in RETRYABLE_NACK_STATUSES and retry_count < MAX_NACK_RETRIES:
+            _LOGGER.log(
+                logging.WARNING if connect_read else logging.ERROR,
+                "Received NACK: %s for %s %d, sequence=%d - retrying (%d/%d)",
+                status_name,
+                request[0].name,
+                request[1],
+                packet.sequence,
+                retry_count + 1,
+                MAX_NACK_RETRIES,
+            )
+
+            self._in_flight_requests[packet.sequence] = (
+                original_packet,
+                retry_count + 1,
+                connect_read,
+            )
+
+            self._start_connection_task(self._retry_packet(original_packet))
+            return
+
         _LOGGER.log(
-            logging.DEBUG if expected else logging.ERROR,
-            "Received NACK: %s, sequence=%d",
-            status.name if status is not None else f"unknown status 0x{raw_status:02X}",
+            logging.WARNING
+            if connect_read and request in OPTIONAL_CONNECT_READS
+            else logging.ERROR,
+            "Received NACK: %s for %s %d, sequence=%d",
+            status_name,
+            request[0].name,
+            request[1],
             packet.sequence,
         )
 
-        if in_flight is None or not self.data_received_callback:
+        if not self.data_received_callback:
             return
-
-        original_packet, _ = in_flight
 
         # `AprilaireClient.data_received` recognizes this `NackError` and
         # fails the pending future rather than reporting it as response data.
@@ -1053,7 +1053,13 @@ class AprilaireClient(SocketClient):
             self.futures[future_key] = unresolved_entries
 
         if send_thermostat_name_fallback:
-            asyncio.ensure_future(self.read_thermostat_name())
+            asyncio.ensure_future(self._read_thermostat_name_fallback())
+
+    async def _read_thermostat_name_fallback(self):
+        """Read the next thermostat name attribute as the client's own read"""
+        _CONNECT_READ.set(True)
+
+        await self.read_thermostat_name()
 
     def _record_unsupported_attribute(
         self,
@@ -1076,14 +1082,6 @@ class AprilaireClient(SocketClient):
             return nack_error
 
         key = (functional_domain, attribute)
-
-        if key not in self.unsupported_attributes:
-            _LOGGER.warning(
-                "Thermostat does not support %s %d (%s); not requesting it again",
-                functional_domain.name,
-                attribute,
-                nack_error.status.name,
-            )
 
         unsupported_error = UnsupportedAttributeError(
             nack_error.status, nack_error.raw_status
