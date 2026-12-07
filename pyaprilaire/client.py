@@ -788,7 +788,7 @@ class AprilaireClient(SocketClient):
         # Only the current connection's protocol may report data, refresh
         # status or reconnect: one that a stop or a newer connection replaced
         # must not mark the client unavailable or tear down its replacement.
-        protocol = _AprilaireClientProtocol(None)
+        protocol = self._new_protocol()
 
         async def data_received_if_current(*args):
             if protocol is self.protocol:
@@ -807,6 +807,10 @@ class AprilaireClient(SocketClient):
         protocol.reconnect_action = reconnect_if_current
 
         return protocol
+
+    def _new_protocol(self) -> _AprilaireClientProtocol:
+        """Return a protocol for `create_protocol` to wire to the client"""
+        return _AprilaireClientProtocol(None)
 
     async def connection_made(self):
         """Called when a connection to the thermostat has been made.

@@ -512,9 +512,29 @@ async def test_auto_reconnect_loop_hands_off_after_reconnect(client: SocketClien
     client.reconnect_interval = 0.01
     await client.start_listen()
 
+    # Like a real reconnect, clear the break future the loop waits on.
     with patch(
-        "pyaprilaire.socket_client.SocketClient._reconnect", new=AsyncMock()
+        "pyaprilaire.socket_client.SocketClient._reconnect",
+        new=AsyncMock(side_effect=lambda _: client._cancel_auto_reconnect_loop()),
     ) as reconnect:
         await asyncio.wait_for(client._auto_reconnect_loop(), 1)
 
     reconnect.assert_awaited_once_with(10)
+
+
+@pytest.mark.parametrize("reconnect", ["_reconnect", "_reconnect_once"])
+async def test_reconnect_clears_reconnecting_when_state_callback_fails(
+    client: SocketClient, reconnect: str
+):
+    client.stopped = False
+
+    with (
+        patch(
+            "pyaprilaire.socket_client.SocketClient.state_changed",
+            new=Mock(side_effect=[RuntimeError("callback"), None]),
+        ),
+        pytest.raises(RuntimeError),
+    ):
+        await getattr(client, reconnect)()
+
+    assert not client.reconnecting

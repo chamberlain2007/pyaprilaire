@@ -114,25 +114,26 @@ class SocketClient:
         generation = self._generation
         self.reconnecting = True
 
-        self.state_changed()
-
-        self._disconnect()
-
         try:
+            self.state_changed()
+
+            self._disconnect()
+
             if connect_wait_period is not None and connect_wait_period > 0:
                 await asyncio.sleep(connect_wait_period)
 
             if generation != self._generation:
                 return
 
-            if await self._connect(generation):
-                asyncio.ensure_future(self._auto_reconnect_loop())
+            try:
+                if await self._connect(generation):
+                    asyncio.ensure_future(self._auto_reconnect_loop())
 
-        except Exception as exc:  # pylint: disable=broad-except
-            _LOGGER.error("Failed to connect to thermostat: %s", str(exc))
+            except Exception as exc:  # pylint: disable=broad-except
+                _LOGGER.error("Failed to connect to thermostat: %s", str(exc))
 
-            if generation == self._generation and not self.stopped:
-                asyncio.ensure_future(self._reconnect(10))
+                if generation == self._generation and not self.stopped:
+                    asyncio.ensure_future(self._reconnect(10))
 
         finally:
             if self.reconnecting and generation == self._generation:
@@ -147,11 +148,11 @@ class SocketClient:
         generation = self._generation
         self.reconnecting = True
 
-        self.state_changed()
-
-        self._disconnect()
-
         try:
+            self.state_changed()
+
+            self._disconnect()
+
             await self._connect(generation)
         finally:
             if self.reconnecting and generation == self._generation:
