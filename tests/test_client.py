@@ -14,6 +14,7 @@ from pyaprilaire.client import (
     THERMOSTAT_NAME_ATTRIBUTES,
     AprilaireClient,
     AprilaireResponseError,
+    ConnectionLostError,
     NackError,
     ResponseTimeoutError,
     UnsupportedAttributeError,
@@ -3070,3 +3071,165 @@ async def test_protocol_nack_without_callback_is_logged(caplog):
 
     assert _nack_record(caplog).levelno == logging.ERROR
     assert packet.sequence not in protocol._in_flight_requests
+
+
+def _connect_client(client: AprilaireClient) -> _AprilaireClientProtocol:
+    """Give `client` a current protocol with a live transport"""
+    protocol = client.create_protocol()
+    protocol.transport = Mock()
+    client.protocol = protocol
+    client.stopped = False
+    client.connected = True
+    return protocol
+
+
+async def _start_wait(client: AprilaireClient, timeout: int | None):
+    task = asyncio.ensure_future(client.read_control_and_wait(timeout))
+    await asyncio.sleep(0)
+    assert client.futures
+    return task
+
+
+@pytest.mark.parametrize("timeout", [60, None])
+async def test_client_connection_lost_fails_pending_waits(
+    client: AprilaireClient, timeout: int | None
+):
+    protocol = _connect_client(client)
+    client._reconnect_with_delay = AsyncMock()
+    task = await _start_wait(client, timeout)
+
+    protocol.connection_lost(None)
+
+    with pytest.raises(ConnectionLostError):
+        await asyncio.wait_for(task, 1)
+
+    assert client.futures == {}
+
+
+@pytest.mark.parametrize("timeout", [60, None])
+async def test_client_stop_listen_fails_pending_waits(
+    client: AprilaireClient, timeout: int | None
+):
+    _connect_client(client)
+    task = await _start_wait(client, timeout)
+
+    client.stop_listen()
+
+    with pytest.raises(ConnectionLostError):
+        await asyncio.wait_for(task, 1)
+
+    assert client.futures == {}
+
+
+async def test_client_stop_listen_fails_waits_without_connection(
+    client: AprilaireClient,
+):
+    _connect_client(client).transport = None
+    task = await _start_wait(client, 60)
+
+    client.stop_listen()
+
+    with pytest.raises(ConnectionLostError):
+        await asyncio.wait_for(task, 1)
+
+
+async def test_client_disconnect_fails_waits_of_live_connection(
+    client: AprilaireClient,
+):
+    # A periodic or one-shot reconnect drops the connection through here.
+    _connect_client(client)
+    task = await _start_wait(client, 60)
+
+    client._disconnect()
+
+    with pytest.raises(ConnectionLostError):
+        await asyncio.wait_for(task, 1)
+
+
+async def test_client_wait_after_connection_lost_keeps_waiting(
+    client: AprilaireClient,
+):
+    # A wait started during the reconnect backoff behaves as before.
+    protocol = _connect_client(client)
+    client._reconnect_with_delay = AsyncMock()
+    protocol.connection_lost(None)
+    task = await _start_wait(client, 60)
+
+    client._disconnect()
+    await asyncio.sleep(0)
+
+    assert not task.done()
+    task.cancel()
+
+
+async def test_client_stale_connection_lost_keeps_current_waits(
+    client: AprilaireClient,
+):
+    stale = _connect_client(client)
+    _connect_client(client)
+    task = await _start_wait(client, 60)
+
+    stale.connection_lost(None)
+    await asyncio.sleep(0)
+
+    assert not task.done()
+    task.cancel()
+
+
+async def test_client_old_wait_not_resolved_on_new_connection(
+    client: AprilaireClient,
+):
+    protocol = _connect_client(client)
+    client._reconnect_with_delay = AsyncMock()
+    task = await _start_wait(client, 60)
+    sequence = protocol.sequence
+
+    protocol.connection_lost(None)
+    _connect_client(client)
+
+    # A response on the new connection reusing the old sequence number.
+    await client.data_received(
+        FunctionalDomain.CONTROL, 1, {Attribute.MODE: 1}, sequence
+    )
+
+    with pytest.raises(ConnectionLostError):
+        await asyncio.wait_for(task, 1)
+
+
+def test_connection_lost_error_is_response_error():
+    assert issubclass(ConnectionLostError, AprilaireResponseError)
+    assert not issubclass(ConnectionLostError, ResponseTimeoutError)
+
+
+async def test_client_stop_listen_during_startup_logs_no_error(
+    client: AprilaireClient, caplog, monkeypatch
+):
+    # Stopping while `_update_status` waits in `configure_cos` fails that
+    # wait; the startup task must end quietly rather than log an error.
+    sleep = asyncio.sleep
+
+    async def no_delay(_delay, *args, **kwargs):
+        await sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", no_delay)
+
+    protocol = _connect_client(client)
+
+    with caplog.at_level(logging.ERROR, logger="pyaprilaire.client"):
+        protocol.connection_made(Mock(asyncio.Transport))
+        tasks = set(protocol._connection_tasks)
+
+        async def cos_read_pending():
+            while (FunctionalDomain.STATUS, 1) not in client.futures:
+                await sleep(0)
+
+        await asyncio.wait_for(cos_read_pending(), 1)
+
+        client.stop_listen()
+        # A real transport reports `connection_lost` on a later loop turn.
+        await sleep(0)
+        protocol.connection_lost(None)
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert "Connection task failed" not in caplog.text
+    assert not protocol._connection_tasks
