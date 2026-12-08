@@ -41,10 +41,11 @@ async def main() -> None:
     try:
         status = await client.read_thermostat_status_and_wait(timeout=5)
         print(status.get(Attribute.HEATING_EQUIPMENT_STATUS))
+        await client.update_setpoint(
+            cool_setpoint=24, heat_setpoint=20
+        )  # degrees Celsius; changes the thermostat's setpoints
     except AprilaireResponseError as error:
         print("No answer:", error)
-
-    await client.update_setpoint(cool_setpoint=24, heat_setpoint=20)
 
     await asyncio.sleep(5)
 
@@ -54,9 +55,9 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-On each connection the client requests the thermostat's status, settings and identification and subscribes to change of state (COS) updates, so most values arrive through the callback without being asked for. Writes such as `update_setpoint` don't wait for an answer; the thermostat's COS update reports the new value.
+If the initial connection fails, `start_listen()` logs the error and returns normally while the client retries in the background. On each connection the client requests the thermostat's status, settings and identification and subscribes to change of state (COS) updates, so most values arrive through the callback without being asked for. Writes such as `update_setpoint` don't wait for an answer; the thermostat's COS update reports the new value.
 
-The `read_*_and_wait` methods return the decoded values for one request. They raise `ResponseTimeoutError` if no answer arrives in time, and `NackError` if the thermostat rejects the request; both derive from `AprilaireResponseError`. When the rejection shows the model doesn't implement the attribute at all, the error is an `UnsupportedAttributeError`, the client remembers it, and `is_attribute_supported` then returns `False` for that attribute. The model-dependent sensor reads (`read_sensor_values*`, `read_written_outdoor_temperature*`) check this and raise without asking the thermostat again.
+The `read_*_and_wait` methods return the decoded values for one request. They raise `ResponseTimeoutError` if no answer arrives in time, `NackError` if the thermostat rejects the request, and `ConnectionLostError` if the connection is lost or the client is stopped first; all derive from `AprilaireResponseError`. When the rejection shows the model doesn't implement the attribute at all, the error is an `UnsupportedAttributeError`, the client remembers it, and `is_attribute_supported` then returns `False` for that attribute. The model-dependent sensor reads (`read_sensor_values*`, `read_written_outdoor_temperature*`) check this and raise without asking the thermostat again. Similarly, `read_thermostat_name*` raises `UnsupportedThermostatNameError` without asking the thermostat again once both name attributes have been refused.
 
 # Interactive session
 
