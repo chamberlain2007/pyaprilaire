@@ -4,6 +4,7 @@ import asyncio
 import logging
 import random
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any
 
 from .const import QUEUE_FREQUENCY, Action, Attribute, FunctionalDomain, NackStatus
@@ -49,12 +50,30 @@ UNSUPPORTED_NACK_STATUSES = frozenset(
     }
 )
 
+# Reads the client sends itself that a device may lack. A final NACK of one
+# is logged at warning rather than error.
+OPTIONAL_CONNECT_READS = frozenset(
+    {
+        (FunctionalDomain.CONTROL, 3),
+        (FunctionalDomain.CONTROL, 4),
+        (FunctionalDomain.SENSORS, 1),
+        (FunctionalDomain.SENSORS, 4),
+        (FunctionalDomain.IDENTIFICATION, 4),
+        (FunctionalDomain.IDENTIFICATION, 5),
+    }
+)
+
+# Set while the client sends its own reads, so a caller's concurrent request
+# from another task isn't marked as one.
+_CONNECT_READ: ContextVar[bool] = ContextVar("_CONNECT_READ", default=False)
+
 
 class AprilaireResponseError(Exception):
     """Base class for a request failing to produce response data.
 
     The subclasses say why: `ResponseTimeoutError` for nothing coming back
-    in time, `NackError` for the thermostat rejecting the request.
+    in time, `NackError` for the thermostat rejecting the request,
+    `ConnectionLostError` for the connection closing first.
     """
 
 
@@ -95,6 +114,14 @@ class UnsupportedThermostatNameError(UnsupportedAttributeError):
 
     It carries the status of the NACK that refused the last of them.
     """
+
+
+class ConnectionLostError(AprilaireResponseError):
+    """Raised for a pending request whose connection was lost, or whose
+    client was stopped, before a response arrived"""
+
+    def __init__(self) -> None:
+        super().__init__("Connection lost before a response arrived")
 
 
 class ResponseTimeoutError(AprilaireResponseError):
@@ -216,6 +243,10 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         # connection. `None` means connecting only starts the queue loop.
         self.connected_action = connected_action
 
+        # Called first in `connection_lost`, so the owning client can fail
+        # requests sent on this connection.
+        self.connection_lost_action: Callable[[], None] | None = None
+
         self.transport: asyncio.Transport | None = None
 
         self.packet_queue = asyncio.Queue()
@@ -226,7 +257,8 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         # NACK retry count, so `_handle_nack` can attribute a NACK back to
         # the request that caused it. Bounded at 128 entries by
         # `_get_sequence` cycling sequence numbers through 0-127.
-        self._in_flight_requests: dict[int, tuple[Packet, int]] = {}
+        # Each entry also records whether the client sent the read itself.
+        self._in_flight_requests: dict[int, tuple[Packet, int, bool]] = {}
 
         self._receive_buffer = bytearray()
         self._resyncing = False
@@ -245,7 +277,11 @@ class _AprilaireClientProtocol(asyncio.Protocol):
     def _connection_task_done(self, task: asyncio.Future) -> None:
         self._connection_tasks.discard(task)
 
-        if not task.cancelled() and (exception := task.exception()) is not None:
+        # A wait failed by the connection closing is a normal end, not a failure.
+        if task.cancelled() or isinstance(task.exception(), ConnectionLostError):
+            return
+
+        if (exception := task.exception()) is not None:
             _LOGGER.error("Connection task failed", exc_info=exception)
 
     def _get_sequence(self):
@@ -259,7 +295,9 @@ class _AprilaireClientProtocol(asyncio.Protocol):
 
         packet.sequence = self._get_sequence()
 
-        self._in_flight_requests[packet.sequence] = (packet, 0)
+        connect_read = _CONNECT_READ.get() and packet.action == Action.READ_REQUEST
+
+        self._in_flight_requests[packet.sequence] = (packet, 0, connect_read)
 
         await self.packet_queue.put(packet)
 
@@ -467,38 +505,55 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         except ValueError:
             status = None
 
+        status_name = (
+            status.name if status is not None else f"unknown status 0x{raw_status:02X}"
+        )
+
         in_flight = self._in_flight_requests.pop(packet.sequence, None)
 
-        if in_flight is not None:
-            original_packet, retry_count = in_flight
+        if in_flight is None:
+            _LOGGER.error(
+                "Received NACK: %s, sequence=%d", status_name, packet.sequence
+            )
+            return
 
-            if status in RETRYABLE_NACK_STATUSES and retry_count < MAX_NACK_RETRIES:
-                _LOGGER.error(
-                    "Received NACK: %s, sequence=%d - retrying (%d/%d)",
-                    status.name,
-                    packet.sequence,
-                    retry_count + 1,
-                    MAX_NACK_RETRIES,
-                )
+        original_packet, retry_count, connect_read = in_flight
+        request = (original_packet.functional_domain, original_packet.attribute)
 
-                self._in_flight_requests[packet.sequence] = (
-                    original_packet,
-                    retry_count + 1,
-                )
+        if status in RETRYABLE_NACK_STATUSES and retry_count < MAX_NACK_RETRIES:
+            _LOGGER.log(
+                logging.WARNING if connect_read else logging.ERROR,
+                "Received NACK: %s for %s %d, sequence=%d - retrying (%d/%d)",
+                status_name,
+                request[0].name,
+                request[1],
+                packet.sequence,
+                retry_count + 1,
+                MAX_NACK_RETRIES,
+            )
 
-                self._start_connection_task(self._retry_packet(original_packet))
-                return
+            self._in_flight_requests[packet.sequence] = (
+                original_packet,
+                retry_count + 1,
+                connect_read,
+            )
 
-        _LOGGER.error(
-            "Received NACK: %s, sequence=%d",
-            status.name if status is not None else f"unknown status 0x{raw_status:02X}",
+            self._start_connection_task(self._retry_packet(original_packet))
+            return
+
+        _LOGGER.log(
+            logging.WARNING
+            if connect_read and request in OPTIONAL_CONNECT_READS
+            else logging.ERROR,
+            "Received NACK: %s for %s %d, sequence=%d",
+            status_name,
+            request[0].name,
+            request[1],
             packet.sequence,
         )
 
-        if in_flight is None or not self.data_received_callback:
+        if not self.data_received_callback:
             return
-
-        original_packet, _ = in_flight
 
         # `AprilaireClient.data_received` recognizes this `NackError` and
         # fails the pending future rather than reporting it as response data.
@@ -523,6 +578,9 @@ class _AprilaireClientProtocol(asyncio.Protocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         """Called when the connection to the socket has been lost"""
+        if self.connection_lost_action:
+            self.connection_lost_action()
+
         if self.data_received_callback:
             asyncio.ensure_future(
                 self.data_received_callback(
@@ -877,15 +935,43 @@ class AprilaireClient(SocketClient):
             if protocol is self.protocol:
                 await self.connection_made()
 
+        def connection_lost_if_current():
+            if protocol is self.protocol:
+                self._fail_pending_waits()
+
         async def reconnect_if_current():
             if protocol is self.protocol and not self.stopped:
                 await self._reconnect_with_delay()
 
         protocol.data_received_callback = data_received_if_current
         protocol.connected_action = connection_made_if_current
+        protocol.connection_lost_action = connection_lost_if_current
         protocol.reconnect_action = reconnect_if_current
 
         return protocol
+
+    def stop_listen(self):
+        """Stop listening, failing every pending wait"""
+        super().stop_listen()
+
+        self._fail_pending_waits()
+
+    def _disconnect(self):
+        """Disconnect, failing the waits of the connection it closes"""
+        if self.protocol and self.protocol.transport:
+            self._fail_pending_waits()
+
+        super()._disconnect()
+
+    def _fail_pending_waits(self):
+        """Fail every pending `wait_for_response` with `ConnectionLostError`,
+        so none can be resolved by a response on a later connection"""
+        pending, self.futures = self.futures, {}
+
+        for entries in pending.values():
+            for future, _ in entries:
+                if not future.done():
+                    future.set_exception(ConnectionLostError())
 
     def _new_protocol(self) -> _AprilaireClientProtocol:
         """Return a protocol for `create_protocol` to wire to the client"""
@@ -908,6 +994,15 @@ class AprilaireClient(SocketClient):
         """
         await asyncio.sleep(2)
 
+        token = _CONNECT_READ.set(True)
+
+        try:
+            await self._send_connect_reads()
+        finally:
+            _CONNECT_READ.reset(token)
+
+    async def _send_connect_reads(self):
+        """The requests `_update_status` sends on each connection."""
         await self.read_mac_address()
         await self.read_thermostat_status()
         await self.read_iaq_status()  # spec Appendix J.13
@@ -1006,7 +1101,13 @@ class AprilaireClient(SocketClient):
             self.futures[future_key] = unresolved_entries
 
         if send_thermostat_name_fallback:
-            asyncio.ensure_future(self.read_thermostat_name())
+            asyncio.ensure_future(self._read_thermostat_name_fallback())
+
+    async def _read_thermostat_name_fallback(self):
+        """Read the next thermostat name attribute as the client's own read"""
+        _CONNECT_READ.set(True)
+
+        await self.read_thermostat_name()
 
     def _record_unsupported_attribute(
         self,
@@ -1133,8 +1234,9 @@ class AprilaireClient(SocketClient):
         caused it, including an unsolicited COS (spec section H.4).
 
         Returns the response data, or raises `ResponseTimeoutError` if none
-        arrived within `timeout` and `NackError` if the request was
-        terminally NACKed.
+        arrived within `timeout`, `NackError` if the request was terminally
+        NACKed and `ConnectionLostError` if the connection was lost or the
+        client stopped first.
         """
 
         loop = asyncio.get_running_loop()
