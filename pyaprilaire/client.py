@@ -4,6 +4,7 @@ import asyncio
 import logging
 import random
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any
 
 from .const import QUEUE_FREQUENCY, Action, Attribute, FunctionalDomain, NackStatus
@@ -12,10 +13,13 @@ from .socket_client import SocketClient
 
 _LOGGER = logging.getLogger(__name__)
 
-# Spec section F: CNT is 2 bytes, so a complete frame is at most CNT + 5
-# (REV, SEQ, CNT high/low, PAYLOAD, CRC) bytes. A buffer past this holds no
-# complete frame and never will.
-MAX_BUFFER_SIZE = 65535 + 5
+# Spec section F allows CNT up to 0xFFFF, but the longest defined payload is
+# 107 bytes (1.2 Contractor Information), so a nonzero CNT high byte means
+# lost frame boundaries.
+MAX_FRAME_LENGTH = 255 + 5
+
+# Spec sections G and H.5: the shortest payload is a NACK's, 2 bytes.
+MIN_FRAME_LENGTH = 2 + 5
 
 # Spec section H.5 "Action in Case of NACK": the only status codes whose
 # action is to retry rather than to clear the transaction from the queue.
@@ -46,12 +50,30 @@ UNSUPPORTED_NACK_STATUSES = frozenset(
     }
 )
 
+# Reads the client sends itself that a device may lack. A final NACK of one
+# is logged at warning rather than error.
+OPTIONAL_CONNECT_READS = frozenset(
+    {
+        (FunctionalDomain.CONTROL, 3),
+        (FunctionalDomain.CONTROL, 4),
+        (FunctionalDomain.SENSORS, 1),
+        (FunctionalDomain.SENSORS, 4),
+        (FunctionalDomain.IDENTIFICATION, 4),
+        (FunctionalDomain.IDENTIFICATION, 5),
+    }
+)
+
+# Set while the client sends its own reads, so a caller's concurrent request
+# from another task isn't marked as one.
+_CONNECT_READ: ContextVar[bool] = ContextVar("_CONNECT_READ", default=False)
+
 
 class AprilaireResponseError(Exception):
     """Base class for a request failing to produce response data.
 
     The subclasses say why: `ResponseTimeoutError` for nothing coming back
-    in time, `NackError` for the thermostat rejecting the request.
+    in time, `NackError` for the thermostat rejecting the request,
+    `ConnectionLostError` for the connection closing first.
     """
 
 
@@ -84,6 +106,22 @@ class UnsupportedAttributeError(NackError):
     answer came from the device or from the cache. It carries the status of
     the NACK behind it.
     """
+
+
+class UnsupportedThermostatNameError(UnsupportedAttributeError):
+    """Raised once the thermostat has refused every attribute the location
+    and name can be read from (`THERMOSTAT_NAME_ATTRIBUTES`).
+
+    It carries the status of the NACK that refused the last of them.
+    """
+
+
+class ConnectionLostError(AprilaireResponseError):
+    """Raised for a pending request whose connection was lost, or whose
+    client was stopped, before a response arrived"""
+
+    def __init__(self) -> None:
+        super().__init__("Connection lost before a response arrived")
 
 
 class ResponseTimeoutError(AprilaireResponseError):
@@ -141,7 +179,7 @@ COS_SUBSCRIPTIONS = [
     (Attribute.COS_AWAY_SETTINGS, 1),
     (Attribute.COS_SCHEDULE_DAY, 0),
     (Attribute.COS_SCHEDULE_HOLD, 1),
-    (Attribute.COS_HEAT_BLAST, 0),
+    (Attribute.COS_HEAT_BLAST, 1),
     (Attribute.COS_SERVICE_REMINDERS_STATUS, 1),
     (Attribute.COS_ALERTS_STATUS, 1),
     (Attribute.COS_ALERTS_SETTINGS, 1),
@@ -163,6 +201,17 @@ DEFAULT_COS_SUBSCRIPTIONS: dict[Attribute, int] = {
 }
 
 type AttributeKey = tuple[FunctionalDomain, int]
+
+# IDENTIFICATION attributes that carry the thermostat location and name, in
+# the order to try them. Most models answer 5, so it must stay the default to
+# avoid an extra round trip; the 6003 NACKs 5 as UNKNOWN_ATTRIBUTE and answers
+# 4, which has the same layout.
+DEFAULT_THERMOSTAT_NAME_ATTRIBUTE = 5
+FALLBACK_THERMOSTAT_NAME_ATTRIBUTE = 4
+THERMOSTAT_NAME_ATTRIBUTES = (
+    DEFAULT_THERMOSTAT_NAME_ATTRIBUTE,
+    FALLBACK_THERMOSTAT_NAME_ATTRIBUTE,
+)
 
 # Attributes whose support varies by thermostat model (spec 5.1 RAT/LAT
 # sensors, spec 5.4 written outdoor temperature), paired with the attribute
@@ -194,6 +243,10 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         # connection. `None` means connecting only starts the queue loop.
         self.connected_action = connected_action
 
+        # Called first in `connection_lost`, so the owning client can fail
+        # requests sent on this connection.
+        self.connection_lost_action: Callable[[], None] | None = None
+
         self.transport: asyncio.Transport | None = None
 
         self.packet_queue = asyncio.Queue()
@@ -204,9 +257,32 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         # NACK retry count, so `_handle_nack` can attribute a NACK back to
         # the request that caused it. Bounded at 128 entries by
         # `_get_sequence` cycling sequence numbers through 0-127.
-        self._in_flight_requests: dict[int, tuple[Packet, int]] = {}
+        # Each entry also records whether the client sent the read itself.
+        self._in_flight_requests: dict[int, tuple[Packet, int, bool]] = {}
 
         self._receive_buffer = bytearray()
+        self._resyncing = False
+        self._skipped = 0
+
+        # Tasks that only make sense while this connection is up, cancelled
+        # by `connection_lost`.
+        self._connection_tasks: set[asyncio.Future] = set()
+
+    def _start_connection_task(self, coroutine) -> None:
+        """Run `coroutine` until it finishes or the connection is lost"""
+        task = asyncio.ensure_future(coroutine)
+        self._connection_tasks.add(task)
+        task.add_done_callback(self._connection_task_done)
+
+    def _connection_task_done(self, task: asyncio.Future) -> None:
+        self._connection_tasks.discard(task)
+
+        # A wait failed by the connection closing is a normal end, not a failure.
+        if task.cancelled() or isinstance(task.exception(), ConnectionLostError):
+            return
+
+        if (exception := task.exception()) is not None:
+            _LOGGER.error("Connection task failed", exc_info=exception)
 
     def _get_sequence(self):
         self.sequence = (self.sequence + 1) % 128
@@ -219,7 +295,9 @@ class _AprilaireClientProtocol(asyncio.Protocol):
 
         packet.sequence = self._get_sequence()
 
-        self._in_flight_requests[packet.sequence] = (packet, 0)
+        connect_read = _CONNECT_READ.get() and packet.action == Action.READ_REQUEST
+
+        self._in_flight_requests[packet.sequence] = (packet, 0, connect_read)
 
         await self.packet_queue.put(packet)
 
@@ -269,35 +347,107 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         self._empty_packet_queue()
 
         self._receive_buffer = bytearray()
+        self._resyncing = False
+        self._skipped = 0
 
-        asyncio.ensure_future(self._queue_loop())
+        self._start_connection_task(self._queue_loop())
 
         if self.connected_action:
-            asyncio.ensure_future(self.connected_action())
+            self._start_connection_task(self.connected_action())
 
     def _parse_received_data(self, data: bytes) -> list[Packet]:
         """Buffer newly-received bytes and parse whatever complete frames
         that leaves available.
 
-        A single TCP read can contain several frames, or only part of one, so
-        a trailing partial frame stays buffered for the next call.
+        A trailing partial frame stays buffered for the next call. After a
+        corrupt frame, bytes are skipped until a frame that decodes.
         """
-        self._receive_buffer.extend(data)
+        buffer = self._receive_buffer
+        buffer.extend(data)
+        frames: list[bytes] = []
 
-        parseable_length = Packet.get_parseable_length(self._receive_buffer)
+        while len(buffer) >= 4:
+            frame_length = self._frame_length(buffer, 0)
 
-        if parseable_length == 0:
-            if len(self._receive_buffer) > MAX_BUFFER_SIZE:  # pragma: no cover
-                # Unreachable while get_parseable_length always finds a
-                # frame boundary in a buffer this long.
-                self._receive_buffer = bytearray()
+            if frame_length is None:
+                self._skip(1)
+                continue
 
-            return []
+            if len(buffer) < frame_length:
+                start = self._find_frame(buffer) if self._resyncing else None
 
-        parseable_data = bytes(self._receive_buffer[:parseable_length])
-        del self._receive_buffer[:parseable_length]
+                if start is None:
+                    break
 
-        return list(Packet.parse(parseable_data))
+                self._skip(start)
+                continue
+
+            frame = bytes(buffer[:frame_length])
+
+            if not self._is_frame(frame, strict=self._resyncing):
+                self._skip(1)
+                continue
+
+            del buffer[:frame_length]
+            frames.append(frame)
+
+            if self._resyncing:
+                _LOGGER.debug("Resynced after skipping %d bytes", self._skipped)
+                self._resyncing = False
+
+        return [packet for frame in frames for packet in Packet.parse(frame)]
+
+    def _skip(self, count: int) -> None:
+        """Drop `count` bytes from the receive buffer while resyncing"""
+        if not self._resyncing:
+            _LOGGER.warning("Skipping received data that isn't a valid frame")
+            self._resyncing = True
+            self._skipped = 0
+
+        del self._receive_buffer[:count]
+        self._skipped += count
+
+    @staticmethod
+    def _frame_length(buffer: bytearray, start: int) -> int | None:
+        """Return the length the header at `start` claims, or None if no
+        frame can be that long"""
+        frame_length = (buffer[start + 2] << 8 | buffer[start + 3]) + 5
+
+        if MIN_FRAME_LENGTH <= frame_length <= MAX_FRAME_LENGTH:
+            return frame_length
+
+        return None
+
+    @staticmethod
+    def _is_frame(frame: bytes, strict: bool) -> bool:
+        """Return whether `frame` has a valid CRC and, if `strict`, also
+        revision 1 and a payload that decodes"""
+        if not Packet._verify_crc(frame[:-1], frame[-1]):
+            return False
+
+        # Section F allows REV 1-255, but only 1 is used, so a resync
+        # deliberately ends on revision 1 alone.
+        return not strict or (
+            frame[0] == 1 and Packet._parse_frame(frame).error is None
+        )
+
+    @classmethod
+    def _find_frame(cls, buffer: bytearray) -> int | None:
+        """Return where the first complete, decodable frame after the start
+        of `buffer` begins, or None"""
+        for start in range(1, len(buffer) - MIN_FRAME_LENGTH + 1):
+            frame_length = cls._frame_length(buffer, start)
+
+            if (
+                frame_length is not None
+                and len(buffer) >= start + frame_length
+                and cls._is_frame(
+                    bytes(buffer[start : start + frame_length]), strict=True
+                )
+            ):
+                return start
+
+        return None
 
     def data_received(self, data: bytes) -> None:
         """Called when data has been received from the socket"""
@@ -355,38 +505,55 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         except ValueError:
             status = None
 
+        status_name = (
+            status.name if status is not None else f"unknown status 0x{raw_status:02X}"
+        )
+
         in_flight = self._in_flight_requests.pop(packet.sequence, None)
 
-        if in_flight is not None:
-            original_packet, retry_count = in_flight
+        if in_flight is None:
+            _LOGGER.error(
+                "Received NACK: %s, sequence=%d", status_name, packet.sequence
+            )
+            return
 
-            if status in RETRYABLE_NACK_STATUSES and retry_count < MAX_NACK_RETRIES:
-                _LOGGER.error(
-                    "Received NACK: %s, sequence=%d - retrying (%d/%d)",
-                    status.name,
-                    packet.sequence,
-                    retry_count + 1,
-                    MAX_NACK_RETRIES,
-                )
+        original_packet, retry_count, connect_read = in_flight
+        request = (original_packet.functional_domain, original_packet.attribute)
 
-                self._in_flight_requests[packet.sequence] = (
-                    original_packet,
-                    retry_count + 1,
-                )
+        if status in RETRYABLE_NACK_STATUSES and retry_count < MAX_NACK_RETRIES:
+            _LOGGER.log(
+                logging.WARNING if connect_read else logging.ERROR,
+                "Received NACK: %s for %s %d, sequence=%d - retrying (%d/%d)",
+                status_name,
+                request[0].name,
+                request[1],
+                packet.sequence,
+                retry_count + 1,
+                MAX_NACK_RETRIES,
+            )
 
-                asyncio.ensure_future(self._retry_packet(original_packet))
-                return
+            self._in_flight_requests[packet.sequence] = (
+                original_packet,
+                retry_count + 1,
+                connect_read,
+            )
 
-        _LOGGER.error(
-            "Received NACK: %s, sequence=%d",
-            status.name if status is not None else f"unknown status 0x{raw_status:02X}",
+            self._start_connection_task(self._retry_packet(original_packet))
+            return
+
+        _LOGGER.log(
+            logging.WARNING
+            if connect_read and request in OPTIONAL_CONNECT_READS
+            else logging.ERROR,
+            "Received NACK: %s for %s %d, sequence=%d",
+            status_name,
+            request[0].name,
+            request[1],
             packet.sequence,
         )
 
-        if in_flight is None or not self.data_received_callback:
+        if not self.data_received_callback:
             return
-
-        original_packet, _ = in_flight
 
         # `AprilaireClient.data_received` recognizes this `NackError` and
         # fails the pending future rather than reporting it as response data.
@@ -411,6 +578,9 @@ class _AprilaireClientProtocol(asyncio.Protocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         """Called when the connection to the socket has been lost"""
+        if self.connection_lost_action:
+            self.connection_lost_action()
+
         if self.data_received_callback:
             asyncio.ensure_future(
                 self.data_received_callback(
@@ -421,6 +591,11 @@ class _AprilaireClientProtocol(asyncio.Protocol):
         self.transport = None
 
         self._receive_buffer = bytearray()
+        self._resyncing = False
+        self._skipped = 0
+
+        for task in self._connection_tasks:
+            task.cancel()
 
         if self.reconnect_action:
             asyncio.ensure_future(self.reconnect_action())
@@ -610,10 +785,42 @@ class _AprilaireClientProtocol(asyncio.Protocol):
             Packet(Action.READ_REQUEST, FunctionalDomain.IDENTIFICATION, 2)
         )
 
-    async def read_thermostat_name(self):
-        """Send a reques for the thermostat name"""
+    async def read_thermostat_name(
+        self, attribute: int = DEFAULT_THERMOSTAT_NAME_ATTRIBUTE
+    ):
+        """Send a request for the thermostat location and name, from
+        IDENTIFICATION `attribute` (one of `THERMOSTAT_NAME_ATTRIBUTES`)"""
         return await self._send_packet(
-            Packet(Action.READ_REQUEST, FunctionalDomain.IDENTIFICATION, 5)
+            Packet(Action.READ_REQUEST, FunctionalDomain.IDENTIFICATION, attribute)
+        )
+
+    async def read_zone_system_settings(self):
+        """Send a request for the zone system settings (SETUP attribute 10).
+
+        Undocumented: attribute 10 is not in the Home Automation protocol
+        spec available to this library. The decoded fields (zone count and
+        discharge air temperature limits) come from responses captured on a
+        6003, so other models may NACK it or lay the bytes out differently.
+        """
+        return await self._send_packet(
+            Packet(Action.READ_REQUEST, FunctionalDomain.SETUP, 10)
+        )
+
+    async def read_heat_blast(self):
+        """Send a request for the Heat Blast state (SCHEDULING attribute 5)"""
+        return await self._send_packet(
+            Packet(Action.READ_REQUEST, FunctionalDomain.SCHEDULING, 5)
+        )
+
+    async def set_heat_blast(self, enabled: bool):
+        """Send a request to turn Heat Blast on or off"""
+        return await self._send_packet(
+            Packet(
+                Action.WRITE,
+                FunctionalDomain.SCHEDULING,
+                5,
+                data={Attribute.HEAT_BLAST: int(enabled)},
+            )
         )
 
     async def read_dehumidification_setpoint(self):
@@ -715,11 +922,60 @@ class AprilaireClient(SocketClient):
         await super()._reconnect(self.retry_connection_interval)
 
     def create_protocol(self):
-        return _AprilaireClientProtocol(
-            self.data_received,
-            self._reconnect_with_delay,
-            self.connection_made,
-        )
+        # Only the current connection's protocol may report data, refresh
+        # status or reconnect: one that a stop or a newer connection replaced
+        # must not mark the client unavailable or tear down its replacement.
+        protocol = self._new_protocol()
+
+        async def data_received_if_current(*args):
+            if protocol is self.protocol:
+                await self.data_received(*args)
+
+        async def connection_made_if_current():
+            if protocol is self.protocol:
+                await self.connection_made()
+
+        def connection_lost_if_current():
+            if protocol is self.protocol:
+                self._fail_pending_waits()
+
+        async def reconnect_if_current():
+            if protocol is self.protocol and not self.stopped:
+                await self._reconnect_with_delay()
+
+        protocol.data_received_callback = data_received_if_current
+        protocol.connected_action = connection_made_if_current
+        protocol.connection_lost_action = connection_lost_if_current
+        protocol.reconnect_action = reconnect_if_current
+
+        return protocol
+
+    def stop_listen(self):
+        """Stop listening, failing every pending wait"""
+        super().stop_listen()
+
+        self._fail_pending_waits()
+
+    def _disconnect(self):
+        """Disconnect, failing the waits of the connection it closes"""
+        if self.protocol and self.protocol.transport:
+            self._fail_pending_waits()
+
+        super()._disconnect()
+
+    def _fail_pending_waits(self):
+        """Fail every pending `wait_for_response` with `ConnectionLostError`,
+        so none can be resolved by a response on a later connection"""
+        pending, self.futures = self.futures, {}
+
+        for entries in pending.values():
+            for future, _ in entries:
+                if not future.done():
+                    future.set_exception(ConnectionLostError())
+
+    def _new_protocol(self) -> _AprilaireClientProtocol:
+        """Return a protocol for `create_protocol` to wire to the client"""
+        return _AprilaireClientProtocol(None)
 
     async def connection_made(self):
         """Called when a connection to the thermostat has been made.
@@ -738,6 +994,15 @@ class AprilaireClient(SocketClient):
         """
         await asyncio.sleep(2)
 
+        token = _CONNECT_READ.set(True)
+
+        try:
+            await self._send_connect_reads()
+        finally:
+            _CONNECT_READ.reset(token)
+
+    async def _send_connect_reads(self):
+        """The requests `_update_status` sends on each connection."""
         await self.read_mac_address()
         await self.read_thermostat_status()
         await self.read_iaq_status()  # spec Appendix J.13
@@ -753,7 +1018,9 @@ class AprilaireClient(SocketClient):
         if self.is_attribute_supported(FunctionalDomain.SENSORS, 4):
             await self.read_written_outdoor_temperature()
 
-        await self.read_thermostat_name()
+        if self.is_thermostat_name_supported():
+            await self.read_thermostat_name()
+
         await self.read_scheduling()  # spec Appendix J.11
         await self.configure_cos()
         await self.read_dehumidification_setpoint()
@@ -773,11 +1040,23 @@ class AprilaireClient(SocketClient):
         # reported as response data to the user-supplied callback.
         is_nack_error = isinstance(data, NackError)
 
+        send_thermostat_name_fallback = False
+
         if is_nack_error:
+            was_supported = self.is_attribute_supported(functional_domain, attribute)
+
             # The call that discovers the attribute is missing must raise
             # the same type as every call after it.
             data = self._record_unsupported_attribute(
                 functional_domain, attribute, data
+            )
+
+            send_thermostat_name_fallback = (
+                was_supported
+                and functional_domain == FunctionalDomain.IDENTIFICATION
+                and attribute in THERMOSTAT_NAME_ATTRIBUTES[:-1]
+                and not self.is_attribute_supported(functional_domain, attribute)
+                and self.is_thermostat_name_supported()
             )
         else:
             # Anything coming back for one of these attributes, response or
@@ -798,6 +1077,10 @@ class AprilaireClient(SocketClient):
         unresolved_entries = []
 
         for future, expected_sequence in pending_entries:
+            # `read_thermostat_name_and_wait` sends its own fallback read.
+            if expected_sequence is not None and expected_sequence == sequence:
+                send_thermostat_name_fallback = False
+
             # A future carrying an expected sequence number is pinned to the
             # one request that created it, so an unsolicited COS (spec
             # section H.4, sequence 128-255 per section F note 1) cannot
@@ -816,6 +1099,15 @@ class AprilaireClient(SocketClient):
 
         if unresolved_entries:
             self.futures[future_key] = unresolved_entries
+
+        if send_thermostat_name_fallback:
+            asyncio.ensure_future(self._read_thermostat_name_fallback())
+
+    async def _read_thermostat_name_fallback(self):
+        """Read the next thermostat name attribute as the client's own read"""
+        _CONNECT_READ.set(True)
+
+        await self.read_thermostat_name()
 
     def _record_unsupported_attribute(
         self,
@@ -942,8 +1234,9 @@ class AprilaireClient(SocketClient):
         caused it, including an unsolicited COS (spec section H.4).
 
         Returns the response data, or raises `ResponseTimeoutError` if none
-        arrived within `timeout` and `NackError` if the request was
-        terminally NACKed.
+        arrived within `timeout`, `NackError` if the request was terminally
+        NACKed and `ConnectionLostError` if the connection was lost or the
+        client stopped first.
         """
 
         loop = asyncio.get_running_loop()
@@ -1086,16 +1379,105 @@ class AprilaireClient(SocketClient):
             FunctionalDomain.IDENTIFICATION, 2, timeout, sequence=sequence
         )
 
+    def is_thermostat_name_supported(self) -> bool:
+        """Whether any of `THERMOSTAT_NAME_ATTRIBUTES` may still be read.
+
+        `False` only once the thermostat has refused all of them.
+        """
+        return any(
+            self.is_attribute_supported(FunctionalDomain.IDENTIFICATION, attribute)
+            for attribute in THERMOSTAT_NAME_ATTRIBUTES
+        )
+
+    def _next_thermostat_name_attribute_candidate(self) -> int:
+        """The first of `THERMOSTAT_NAME_ATTRIBUTES` not yet proved
+        unsupported.
+
+        Raises `UnsupportedThermostatNameError` when none is left.
+        """
+        for attribute in THERMOSTAT_NAME_ATTRIBUTES:
+            if self.is_attribute_supported(FunctionalDomain.IDENTIFICATION, attribute):
+                return attribute
+
+        nack_error = self.unsupported_attributes[
+            (FunctionalDomain.IDENTIFICATION, THERMOSTAT_NAME_ATTRIBUTES[-1])
+        ]
+
+        raise UnsupportedThermostatNameError(nack_error.status, nack_error.raw_status)
+
     async def read_thermostat_name(self):
-        """Send a request to read the thermostat name"""
-        return await self.protocol.read_thermostat_name()
+        """Send a request to read the thermostat location and name.
+
+        Reads IDENTIFICATION 5, or 4 once 5 has been NACKed as unsupported.
+        Raises `UnsupportedThermostatNameError` once both have; guard with
+        `is_thermostat_name_supported`.
+        """
+        attribute = self._next_thermostat_name_attribute_candidate()
+
+        return await self.protocol.read_thermostat_name(attribute)
 
     async def read_thermostat_name_and_wait(self, timeout: int | None = None):
-        """Send a request to read the thermostat name and wait for the response"""
-        sequence = await self.read_thermostat_name()
+        """Send a request to read the thermostat location and name and wait
+        for the response, falling back through `THERMOSTAT_NAME_ATTRIBUTES`
+        within the one `timeout`.
+
+        Raises `UnsupportedThermostatNameError` once every attribute has been
+        refused.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        remaining = timeout
+
+        while True:
+            attribute = self._next_thermostat_name_attribute_candidate()
+            sequence = await self.protocol.read_thermostat_name(attribute)
+
+            try:
+                return await self.wait_for_response(
+                    FunctionalDomain.IDENTIFICATION,
+                    attribute,
+                    remaining,
+                    sequence=sequence,
+                )
+            except UnsupportedAttributeError as exc:
+                if not self.is_thermostat_name_supported():
+                    raise UnsupportedThermostatNameError(
+                        exc.status, exc.raw_status
+                    ) from exc
+
+            if deadline is not None:
+                remaining = max(deadline - loop.time(), 0)
+
+    async def read_zone_system_settings(self):
+        """Send a request for the zone system settings (SETUP attribute 10).
+
+        Undocumented and observed only on a 6003; see
+        `_AprilaireClientProtocol.read_zone_system_settings`.
+        """
+        return await self.protocol.read_zone_system_settings()
+
+    async def read_zone_system_settings_and_wait(self, timeout: int | None = None):
+        """Send a request for the zone system settings (SETUP attribute 10)
+        and wait for the response"""
+        sequence = await self.read_zone_system_settings()
         return await self.wait_for_response(
-            FunctionalDomain.IDENTIFICATION, 5, timeout, sequence=sequence
+            FunctionalDomain.SETUP, 10, timeout, sequence=sequence
         )
+
+    async def read_heat_blast(self):
+        """Send a request for the Heat Blast state (SCHEDULING attribute 5)"""
+        return await self.protocol.read_heat_blast()
+
+    async def read_heat_blast_and_wait(self, timeout: int | None = None):
+        """Send a request for the Heat Blast state and wait for the response"""
+        sequence = await self.read_heat_blast()
+        return await self.wait_for_response(
+            FunctionalDomain.SCHEDULING, 5, timeout, sequence=sequence
+        )
+
+    async def set_heat_blast(self, enabled: bool):
+        """Send a request to turn Heat Blast on or off"""
+        return await self.protocol.set_heat_blast(enabled)
 
     async def read_dehumidification_setpoint(self):
         """Send a request for the dehumidification setpoint"""

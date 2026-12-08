@@ -14,6 +14,7 @@ from pyaprilaire.cli.session import (
     EntryWriter,
     LogEntry,
     SessionError,
+    _DebugProtocol,
     check_connection,
     decoded_values,
     format_entry_lines,
@@ -604,3 +605,27 @@ async def test_check_connection_reports_a_refused_connection(session):
     assert not await check_connection(session)
 
     assert session.entries[-1].message == "Unable to connect: refused"
+
+
+async def test_client_protocol_talks_to_client_only_while_current(session):
+    client = session.client
+    client.stopped = False
+    current = client.create_protocol()
+    stale = client.create_protocol()
+    client.protocol = current
+    client.data_received = AsyncMock()
+    client.connection_made = AsyncMock()
+    client._reconnect_with_delay = AsyncMock()
+
+    assert isinstance(current, _DebugProtocol)
+
+    for protocol in (stale, current):
+        await protocol.data_received_callback(
+            FunctionalDomain.NONE, 0, {Attribute.AVAILABLE: False}, None
+        )
+        await protocol.connected_action()
+        await protocol.reconnect_action()
+
+    client.data_received.assert_awaited_once()
+    client.connection_made.assert_awaited_once()
+    client._reconnect_with_delay.assert_awaited_once()

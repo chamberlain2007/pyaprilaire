@@ -6,14 +6,19 @@ from unittest.mock import AsyncMock, Mock, call, patch
 import pytest
 
 from pyaprilaire.client import (
+    _CONNECT_READ,
     COS_SUBSCRIPTIONS,
     COS_SUBSCRIPTIONS_READ_TIMEOUT,
     DEFAULT_COS_SUBSCRIPTIONS,
+    MAX_FRAME_LENGTH,
+    THERMOSTAT_NAME_ATTRIBUTES,
     AprilaireClient,
     AprilaireResponseError,
+    ConnectionLostError,
     NackError,
     ResponseTimeoutError,
     UnsupportedAttributeError,
+    UnsupportedThermostatNameError,
     _AprilaireClientProtocol,
 )
 from pyaprilaire.const import Action, Attribute, FunctionalDomain, NackStatus
@@ -279,34 +284,201 @@ def test_protocol_data_received_split_frame_followed_by_complete_frame(
         assert sequence == 1
 
 
+_CONTROL_FRAME = bytes([1, 1, 0, 7, 3, 2, 1, 1, 2, 10, 20, 107])
+
+
+def _assert_control_frames(protocol: _AprilaireClientProtocol, count: int):
+    assert (
+        protocol.data_received_callback.call_args_list
+        == [
+            call(
+                FunctionalDomain.CONTROL,
+                1,
+                {
+                    Attribute.MODE: 1,
+                    Attribute.FAN_MODE: 2,
+                    Attribute.HEAT_SETPOINT: 10,
+                    Attribute.COOL_SETPOINT: 20,
+                },
+                1,
+            )
+        ]
+        * count
+    )
+
+
+@pytest.mark.parametrize(
+    ("corrupt", "delivered"),
+    [
+        pytest.param(lambda f: f[:2] + bytes([f[2] ^ 0x40]) + f[3:], 3, id="length"),
+        # The corrupted frame itself is intact after the stray byte.
+        pytest.param(lambda f: b"\x00" + f, 4, id="stray_byte"),
+        pytest.param(lambda f: f[:4] + f[5:], 3, id="dropped_byte"),
+        pytest.param(lambda f: f[:6] + bytes([f[6] ^ 0xFF]) + f[7:], 3, id="payload"),
+        pytest.param(lambda f: f[:-1] + bytes([f[-1] ^ 0xFF]), 3, id="crc"),
+        pytest.param(lambda f: bytes(5) + f, 4, id="zero_run"),
+    ],
+)
+def test_protocol_data_received_resyncs_after_corruption(
+    protocol: _AprilaireClientProtocol, corrupt, delivered: int
+):
+    protocol.data_received(corrupt(_CONTROL_FRAME))
+    protocol.data_received(_CONTROL_FRAME * 3)
+
+    _assert_control_frames(protocol, delivered)
+    assert protocol._receive_buffer == bytearray()
+    assert not protocol._resyncing
+
+
+def test_protocol_data_received_resyncs_across_reads(
+    protocol: _AprilaireClientProtocol,
+):
+    protocol.data_received(b"\x00" + _CONTROL_FRAME[:6])
+
+    assert protocol.data_received_callback.call_count == 0
+
+    protocol.data_received(_CONTROL_FRAME[6:])
+    protocol.data_received(_CONTROL_FRAME)
+
+    _assert_control_frames(protocol, 2)
+    assert protocol._receive_buffer == bytearray()
+
+
+def test_protocol_data_received_resync_skips_to_next_valid_frame(
+    protocol: _AprilaireClientProtocol,
+):
+    nack = [1, 1, 0, 2, 6, 7]
+    bad_nack = bytes(nack + [Packet._generate_crc(nack) ^ 0xFF])
+    # After the bad CRC, this claims a 200-byte payload that never arrives.
+    false_header = bytes([1, 1, 0, 200])
+
+    protocol.data_received(bad_nack + false_header)
+
+    assert protocol._resyncing
+    assert protocol.data_received_callback.call_count == 0
+
+    protocol.data_received(_CONTROL_FRAME)
+
+    assert protocol.data_received_callback.call_count == 1
+    assert protocol._receive_buffer == bytearray()
+    assert not protocol._resyncing
+
+
+def test_protocol_data_received_bad_crc_drops_one_frame(
+    protocol: _AprilaireClientProtocol, caplog
+):
+    bad = _CONTROL_FRAME[:6] + bytes([_CONTROL_FRAME[6] ^ 0xFF]) + _CONTROL_FRAME[7:]
+
+    with caplog.at_level(logging.DEBUG, logger="pyaprilaire.client"):
+        protocol.data_received(bad + _CONTROL_FRAME * 2)
+
+    _assert_control_frames(protocol, 2)
+    assert not protocol._resyncing
+    assert "Resynced after skipping 12 bytes" in caplog.text
+
+
+def test_protocol_data_received_bad_cnt_keeps_following_frames(
+    protocol: _AprilaireClientProtocol,
+):
+    # CNT corrupted from 7 to 23 spans the sensor frame and lands on the
+    # next control header, so trusting it would drop the sensor frame.
+    bad = _CONTROL_FRAME[:3] + bytes([23]) + _CONTROL_FRAME[4:]
+    sensor = [1, 1, 0, 11, Action.COS, FunctionalDomain.SENSORS, 2]
+    sensor += [0, 22, 0, 0, 0, 40, 0, 0]
+    sensor_frame = bytes(sensor + [Packet._generate_crc(sensor)])
+
+    protocol.data_received(bad + sensor_frame + _CONTROL_FRAME * 2)
+
+    calls = protocol.data_received_callback.call_args_list
+
+    assert len(calls) == 3
+    assert calls[0][0][:2] == (FunctionalDomain.SENSORS, 2)
+    assert calls[1:] == [calls[1]] * 2
+    assert calls[1][0][:2] == (FunctionalDomain.CONTROL, 1)
+    assert protocol._receive_buffer == bytearray()
+    assert not protocol._resyncing
+
+
+def test_protocol_data_received_raised_cnt_waits_then_resyncs(
+    protocol: _AprilaireClientProtocol,
+):
+    # CNT corrupted from 7 to 135 holds delivery until 140 bytes arrive.
+    bad = _CONTROL_FRAME[:3] + bytes([135]) + _CONTROL_FRAME[4:]
+
+    protocol.data_received(bad)
+
+    for _ in range(10):
+        protocol.data_received(_CONTROL_FRAME)
+
+    assert protocol.data_received_callback.call_count == 0
+    assert not protocol._resyncing
+
+    protocol.data_received(_CONTROL_FRAME)
+
+    _assert_control_frames(protocol, 11)
+    assert protocol._receive_buffer == bytearray()
+    assert not protocol._resyncing
+
+
+def test_protocol_data_received_resync_ignores_undecodable_frame(
+    protocol: _AprilaireClientProtocol,
+):
+    # A CRC-valid frame with an unknown action can't end a resync.
+    unknown = [1, 1, 0, 3, 0x7F, 2, 1]
+    unknown_frame = bytes(unknown + [Packet._generate_crc(unknown)])
+
+    protocol.data_received(b"\xff" * 4 + unknown_frame + _CONTROL_FRAME)
+
+    _assert_control_frames(protocol, 1)
+    assert not protocol._resyncing
+
+
+def test_protocol_data_received_resync_logs(protocol: _AprilaireClientProtocol, caplog):
+    with caplog.at_level(logging.DEBUG, logger="pyaprilaire.client"):
+        protocol.data_received(b"\xff" * 3 + _CONTROL_FRAME)
+
+    assert "isn't a valid frame" in caplog.text
+    assert "Resynced after skipping 3 bytes" in caplog.text
+
+
+def test_protocol_data_received_split_frame_waits_without_resync(
+    protocol: _AprilaireClientProtocol,
+):
+    # A clean stream never resyncs, so a frame split across reads is
+    # delivered whole rather than scanned for frames inside it.
+    for index in range(len(_CONTROL_FRAME)):
+        protocol.data_received(_CONTROL_FRAME[index : index + 1])
+
+    assert protocol.data_received_callback.call_count == 1
+    assert not protocol._resyncing
+
+
+def test_protocol_connection_made_clears_resync(
+    protocol: _AprilaireClientProtocol,
+):
+    protocol._queue_loop = AsyncMock()
+    protocol.data_received(bytes([1, 1, 0xFF, 0xFF]))
+
+    assert protocol._resyncing
+
+    protocol.connection_made(None)
+
+    assert not protocol._resyncing
+
+
 def test_protocol_data_received_never_completing_frame_capped(
     protocol: _AprilaireClientProtocol,
 ):
     # A peer that claims a huge frame (CNT close to its 65535 max) but never
     # finishes sending it must not be allowed to grow the receive buffer
-    # without bound. Declare CNT = 65535 and dribble in data below that cap
-    # without ever completing the frame; once the accumulated buffer would
-    # exceed the max possible frame size, it must be dropped rather than
-    # grown further, and no exception should reach the caller.
+    # without bound, and no exception should reach the caller.
     header = bytes([1, 1, 0xFF, 0xFF])  # REV, SEQ, CNT=65535
     chunk = bytes([0xAA]) * 4096
-
-    buffer_lengths = []
 
     for _ in range(20):
         protocol.data_received(header + chunk)
 
-        buffer_lengths.append(len(protocol._receive_buffer))
-
-        assert buffer_lengths[-1] <= 65535 + 5
-
-    # The buffer must actually have been dropped at some point rather than
-    # merely coincidentally staying under the cap - it would otherwise have
-    # grown monotonically to 20 * 4100 = 82000 bytes.
-    assert any(
-        later < earlier
-        for earlier, later in zip(buffer_lengths, buffer_lengths[1:], strict=False)
-    )
+        assert len(protocol._receive_buffer) <= MAX_FRAME_LENGTH
 
     assert protocol.data_received_callback.call_count == 0
 
@@ -370,6 +542,91 @@ def test_protocol_connection_lost(protocol: _AprilaireClientProtocol):
         "available": False,
     }
     assert sequence is None
+
+
+async def test_protocol_connection_lost_stops_connection_tasks(
+    protocol: _AprilaireClientProtocol,
+):
+    connected = asyncio.Event()
+
+    async def connected_action():
+        connected.set()
+        await asyncio.Event().wait()
+
+    protocol.connected_action = connected_action
+
+    protocol.connection_made(Mock(asyncio.Transport))
+    await connected.wait()
+
+    tasks = set(protocol._connection_tasks)
+    assert len(tasks) == 2
+
+    protocol.connection_lost(None)
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert all(task.cancelled() for task in tasks)
+    assert not protocol._connection_tasks
+    assert protocol.data_received_callback.call_count == 1
+    assert protocol.reconnect_action.call_count == 1
+
+
+async def test_protocol_reconnects_leave_no_queue_loops(
+    protocol: _AprilaireClientProtocol,
+):
+    def queue_loops():
+        return [
+            task
+            for task in asyncio.all_tasks()
+            if (coro := task.get_coro()) is not None
+            and coro.__qualname__.endswith("_queue_loop")
+        ]
+
+    for _ in range(3):
+        protocol.connection_made(Mock(asyncio.Transport))
+        await asyncio.sleep(0)
+        protocol.connection_lost(None)
+        await asyncio.sleep(0)
+
+    assert not queue_loops()
+
+
+async def test_protocol_connection_task_failure_is_logged(
+    protocol: _AprilaireClientProtocol, caplog
+):
+    async def connected_action():
+        raise RuntimeError("boom")
+
+    protocol._queue_loop = AsyncMock()
+    protocol.connected_action = connected_action
+
+    with caplog.at_level(logging.ERROR, logger="pyaprilaire.client"):
+        protocol.connection_made(Mock(asyncio.Transport))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    assert "Connection task failed" in caplog.text
+    assert "boom" in caplog.text
+    assert not protocol._connection_tasks
+
+
+async def test_protocol_connection_lost_cancels_nack_retry(
+    protocol: _AprilaireClientProtocol,
+):
+    packet = Packet(Action.READ_REQUEST, FunctionalDomain.CONTROL, 1)
+    await protocol._send_packet(packet)
+    protocol.packet_queue.get_nowait()
+
+    protocol.data_received(
+        _nack_frame(packet.sequence, int(NackStatus.BUFFER_FULL_OR_DEVICE_BUSY))
+    )
+
+    (retry,) = protocol._connection_tasks
+
+    protocol.connection_lost(None)
+    await asyncio.gather(retry, return_exceptions=True)
+
+    assert retry.cancelled()
+    assert protocol.packet_queue.empty()
 
 
 def test_protocol_get_sequence(protocol: _AprilaireClientProtocol):
@@ -608,6 +865,12 @@ def test_cos_subscriptions_previously_disabled_dependent_channels_now_enabled():
         Attribute.COS_OVER_THE_AIR_ODT_UPDATE_TIMEOUT,  # spec J.15
     ):
         assert DEFAULT_COS_SUBSCRIPTIONS[attribute] == 1
+
+
+def test_cos_subscriptions_enable_heat_blast():
+    # SCHEDULING 5 is mapped, so a COS for it decodes to `Attribute.HEAT_BLAST`
+    # and keeps consumers current without polling.
+    assert DEFAULT_COS_SUBSCRIPTIONS[Attribute.COS_HEAT_BLAST] == 1
 
 
 def test_cos_subscriptions_keep_every_channel_0_9_1_requested():
@@ -880,6 +1143,22 @@ async def test_client_set_hold(
     )
 
 
+async def test_client_set_heat_blast(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    await client.set_heat_blast(True)
+
+    assertPacketQueueContains(
+        protocol,
+        Packet(
+            Action.WRITE,
+            FunctionalDomain.SCHEDULING,
+            5,
+            data={Attribute.HEAT_BLAST: 1},
+        ),
+    )
+
+
 async def test_client_set_dehumidification_setpoint(
     client: AprilaireClient, protocol: _AprilaireClientProtocol
 ):
@@ -1108,12 +1387,15 @@ async def test_client_read_cos_subscriptions_and_wait(
     )
 
 
-def test_client_create_protocol_wires_connection_made(client: AprilaireClient):
+async def test_client_create_protocol_wires_connection_made(client: AprilaireClient):
     # The protocol only knows how to send and receive packets; which
     # requests a fresh connection should make is the client's business.
-    created_protocol = client.create_protocol()
+    client.connection_made = AsyncMock()
+    client.protocol = client.create_protocol()
 
-    assert created_protocol.connected_action == client.connection_made
+    await client.protocol.connected_action()
+
+    client.connection_made.assert_awaited_once()
 
 
 async def test_client_connection_made_updates_status(client: AprilaireClient):
@@ -1321,6 +1603,18 @@ async def test_client_read_iaq_status(
             FunctionalDomain.STATUS,
             7,
             Packet(Action.READ_REQUEST, FunctionalDomain.STATUS, 7),
+        ),
+        (
+            "read_zone_system_settings_and_wait",
+            FunctionalDomain.SETUP,
+            10,
+            Packet(Action.READ_REQUEST, FunctionalDomain.SETUP, 10),
+        ),
+        (
+            "read_heat_blast_and_wait",
+            FunctionalDomain.SCHEDULING,
+            5,
+            Packet(Action.READ_REQUEST, FunctionalDomain.SCHEDULING, 5),
         ),
     ],
 )
@@ -1637,6 +1931,41 @@ async def test_client_reconnect_with_delay(client: AprilaireClient):
         assert reconnect_mock.call_args[0][0] == client.retry_connection_interval
 
 
+async def test_client_protocol_talks_to_client_only_while_current(
+    client: AprilaireClient,
+):
+    client.stopped = False
+    current = client.create_protocol()
+    stale = client.create_protocol()
+    client.protocol = current
+    client.data_received = AsyncMock()
+    client.connection_made = AsyncMock()
+    client._reconnect_with_delay = AsyncMock()
+
+    for protocol in (stale, current):
+        await protocol.data_received_callback(
+            FunctionalDomain.NONE, 0, {Attribute.AVAILABLE: False}, None
+        )
+        await protocol.connected_action()
+        await protocol.reconnect_action()
+
+    client.data_received.assert_awaited_once()
+    client.connection_made.assert_awaited_once()
+    client._reconnect_with_delay.assert_awaited_once()
+
+
+async def test_client_protocol_does_not_reconnect_after_stop(
+    client: AprilaireClient,
+):
+    client.protocol = client.create_protocol()
+    client.stopped = True
+    client._reconnect_with_delay = AsyncMock()
+
+    await client.protocol.reconnect_action()
+
+    client._reconnect_with_delay.assert_not_awaited()
+
+
 async def test_test_connection(client: AprilaireClient):
     reconnect_once_mock = AsyncMock()
 
@@ -1747,11 +2076,11 @@ async def test_protocol_nack_retryable_status_retries_exactly_twice_then_stops(
     protocol.data_received(_nack_frame(sequence, int(status)))
     assert protocol._retry_packet.call_count == 1
     assert protocol._retry_packet.call_args[0][0] is original_packet
-    assert protocol._in_flight_requests[sequence] == (original_packet, 1)
+    assert protocol._in_flight_requests[sequence] == (original_packet, 1, False)
 
     protocol.data_received(_nack_frame(sequence, int(status)))
     assert protocol._retry_packet.call_count == 2
-    assert protocol._in_flight_requests[sequence] == (original_packet, 2)
+    assert protocol._in_flight_requests[sequence] == (original_packet, 2, False)
 
     # Third NACK: the retry budget (2 additional attempts) is exhausted, so
     # no further retry is scheduled and the record is cleared.
@@ -2216,6 +2545,281 @@ async def test_client_unsupported_attributes_survive_a_reconnect(
     assert not client.is_attribute_supported(FunctionalDomain.SENSORS, 1)
 
 
+def _queued_packets(protocol: _AprilaireClientProtocol) -> list[Packet]:
+    return list(protocol.packet_queue._queue)
+
+
+async def _nack_thermostat_name_attribute(
+    client: AprilaireClient, attribute: int, sequence: int = 1
+):
+    await client.data_received(
+        FunctionalDomain.IDENTIFICATION,
+        attribute,
+        NackError(NackStatus.UNKNOWN_ATTRIBUTE, int(NackStatus.UNKNOWN_ATTRIBUTE)),
+        sequence,
+    )
+
+
+async def test_protocol_read_thermostat_name_from_attribute_4(
+    protocol: _AprilaireClientProtocol,
+):
+    await protocol.read_thermostat_name(4)
+
+    assertPacketQueueContains(
+        protocol, Packet(Action.READ_REQUEST, FunctionalDomain.IDENTIFICATION, 4)
+    )
+
+
+async def test_client_thermostat_name_nack_reads_attribute_4(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    """The 6003 NACKs IDENTIFICATION 5 as an unknown attribute and serves
+    the location and name on attribute 4, so that NACK sends the read of 4."""
+
+    await _nack_thermostat_name_attribute(client, 5)
+    await asyncio.sleep(0)
+
+    assert _queued_packets(protocol) == [
+        Packet(Action.READ_REQUEST, FunctionalDomain.IDENTIFICATION, 4)
+    ]
+
+    await _nack_thermostat_name_attribute(client, 5)
+    await asyncio.sleep(0)
+
+    assert protocol.packet_queue.qsize() == 1
+
+
+async def test_client_thermostat_name_nack_resolves_waiters_without_fallback(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    """With 4 already refused there is no fallback to send, and the NACK of
+    5 must still fail every wait on it."""
+
+    await _nack_thermostat_name_attribute(client, 4)
+
+    wait = asyncio.ensure_future(
+        client.wait_for_response(FunctionalDomain.IDENTIFICATION, 5, 1)
+    )
+    await asyncio.sleep(0)
+
+    await _nack_thermostat_name_attribute(client, 5)
+    await asyncio.sleep(0)
+
+    with pytest.raises(UnsupportedAttributeError):
+        await wait
+
+    assert protocol.packet_queue.qsize() == 0
+
+
+async def test_client_read_thermostat_name_uses_attribute_4_after_nack(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    await _nack_thermostat_name_attribute(client, 5)
+    await asyncio.sleep(0)
+    protocol._empty_packet_queue()
+
+    await client.read_thermostat_name()
+
+    assert _queued_packets(protocol) == [
+        Packet(Action.READ_REQUEST, FunctionalDomain.IDENTIFICATION, 4)
+    ]
+
+
+async def test_client_is_thermostat_name_supported(client: AprilaireClient):
+    assert client.is_thermostat_name_supported()
+
+    await _nack_thermostat_name_attribute(client, 5)
+
+    assert client.is_thermostat_name_supported()
+
+    await _nack_thermostat_name_attribute(client, 4)
+
+    assert not client.is_thermostat_name_supported()
+
+
+async def test_client_read_thermostat_name_raises_once_both_attributes_nacked(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    await _nack_thermostat_name_attribute(client, 5)
+    await _nack_thermostat_name_attribute(client, 4)
+    await asyncio.sleep(0)
+    protocol._empty_packet_queue()
+
+    with pytest.raises(UnsupportedThermostatNameError) as exc_info:
+        await client.read_thermostat_name()
+
+    assert exc_info.value.status == NackStatus.UNKNOWN_ATTRIBUTE
+    assert isinstance(exc_info.value, UnsupportedAttributeError)
+    assert protocol.packet_queue.qsize() == 0
+
+
+async def _next_queued_packet(protocol: _AprilaireClientProtocol) -> Packet:
+    while protocol.packet_queue.qsize() < 1:
+        await asyncio.sleep(0)
+
+    return protocol.packet_queue.get_nowait()
+
+
+async def _nack_packet(client: AprilaireClient, packet: Packet):
+    await client.data_received(
+        packet.functional_domain,
+        packet.attribute,
+        NackError(NackStatus.UNKNOWN_ATTRIBUTE, int(NackStatus.UNKNOWN_ATTRIBUTE)),
+        packet.sequence,
+    )
+
+
+async def test_client_read_thermostat_name_and_wait_falls_back_to_attribute_4(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    name_data = {Attribute.LOCATION: "T3M3B5", Attribute.NAME: "Whole Home"}
+
+    async def answer():
+        first_request = await _next_queued_packet(protocol)
+
+        assert first_request == Packet(
+            Action.READ_REQUEST, FunctionalDomain.IDENTIFICATION, 5
+        )
+
+        await _nack_packet(client, first_request)
+
+        fallback_request = await _next_queued_packet(protocol)
+
+        assert fallback_request == Packet(
+            Action.READ_REQUEST, FunctionalDomain.IDENTIFICATION, 4
+        )
+
+        await client.data_received(
+            FunctionalDomain.IDENTIFICATION, 4, name_data, fallback_request.sequence
+        )
+
+    answer_task = asyncio.ensure_future(answer())
+
+    assert await client.read_thermostat_name_and_wait(5) == name_data
+
+    await answer_task
+    await asyncio.sleep(0)
+
+    # The waiter sent the read of 4 itself, so the NACK handler sent none.
+    assert protocol.packet_queue.qsize() == 0
+
+
+async def test_client_read_thermostat_name_and_wait_after_concurrent_nack(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    """A NACK of 5 that arrives after another request already proved 5
+    unsupported still sends this caller's own read of 4."""
+
+    name_data = {Attribute.LOCATION: "T3M3B5", Attribute.NAME: "Whole Home"}
+
+    async def answer():
+        first_request = await _next_queued_packet(protocol)
+
+        await _nack_thermostat_name_attribute(
+            client, 5, sequence=first_request.sequence + 1
+        )
+        await asyncio.sleep(0)
+        protocol._empty_packet_queue()
+
+        await _nack_packet(client, first_request)
+
+        fallback_request = await _next_queued_packet(protocol)
+
+        assert fallback_request.attribute == 4
+
+        await client.data_received(
+            FunctionalDomain.IDENTIFICATION, 4, name_data, fallback_request.sequence
+        )
+
+    answer_task = asyncio.ensure_future(answer())
+
+    assert await client.read_thermostat_name_and_wait(5) == name_data
+
+    await answer_task
+
+
+async def test_client_read_thermostat_name_and_wait_raises_once_both_nacked(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    async def answer():
+        for _ in THERMOSTAT_NAME_ATTRIBUTES:
+            await _nack_packet(client, await _next_queued_packet(protocol))
+
+    answer_task = asyncio.ensure_future(answer())
+
+    with pytest.raises(UnsupportedThermostatNameError):
+        await client.read_thermostat_name_and_wait(5)
+
+    await answer_task
+    await asyncio.sleep(0)
+
+    assert protocol.packet_queue.qsize() == 0
+
+
+async def test_client_read_thermostat_name_and_wait_shares_one_timeout(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    timeout = 0.2
+
+    async def answer():
+        await asyncio.sleep(timeout / 2)
+        await _nack_packet(client, await _next_queued_packet(protocol))
+
+    answer_task = asyncio.ensure_future(answer())
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    with pytest.raises(ResponseTimeoutError) as exc_info:
+        await client.read_thermostat_name_and_wait(timeout)
+
+    await answer_task
+
+    assert exc_info.value.attribute == 4
+    assert loop.time() - started < timeout * 1.5
+
+
+async def test_client_update_status_reads_thermostat_name_from_attribute_4(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    client.wait_for_response = AsyncMock(return_value=None)
+
+    await _nack_thermostat_name_attribute(client, 5)
+    protocol._empty_packet_queue()
+
+    with patch("asyncio.sleep", new=AsyncMock()):
+        await client._update_status()
+
+    identification_reads = [
+        packet.attribute
+        for packet in _queued_packets(protocol)
+        if packet.functional_domain == FunctionalDomain.IDENTIFICATION
+    ]
+
+    assert identification_reads == [2, 4]
+
+
+async def test_client_update_status_skips_thermostat_name_once_both_nacked(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    client.wait_for_response = AsyncMock(return_value=None)
+
+    await _nack_thermostat_name_attribute(client, 5)
+    await _nack_thermostat_name_attribute(client, 4)
+    protocol._empty_packet_queue()
+
+    with patch("asyncio.sleep", new=AsyncMock()):
+        await client._update_status()
+
+    identification_reads = [
+        packet.attribute
+        for packet in _queued_packets(protocol)
+        if packet.functional_domain == FunctionalDomain.IDENTIFICATION
+    ]
+
+    assert identification_reads == [2]
+
+
 async def test_reconnect_with_delay_logs_connection_lost(
     client: AprilaireClient, caplog
 ):
@@ -2240,3 +2844,408 @@ async def test_reconnect_with_delay_silent_for_auto_reconnect(
         await client._reconnect_with_delay()
 
     assert "AprilAire connection lost" not in caplog.text
+
+
+async def _send_connect_read(
+    protocol: _AprilaireClientProtocol, functional_domain, attribute: int
+) -> Packet:
+    packet = Packet(Action.READ_REQUEST, functional_domain, attribute)
+    token = _CONNECT_READ.set(True)
+    try:
+        await protocol._send_packet(packet)
+    finally:
+        _CONNECT_READ.reset(token)
+    return packet
+
+
+def _nack_record(caplog):
+    (record,) = [r for r in caplog.records if "Received NACK" in r.message]
+    return record
+
+
+@pytest.mark.parametrize(
+    ("functional_domain", "attribute"),
+    [
+        (FunctionalDomain.CONTROL, 3),
+        (FunctionalDomain.CONTROL, 4),
+        (FunctionalDomain.SENSORS, 1),
+        (FunctionalDomain.SENSORS, 4),
+        (FunctionalDomain.IDENTIFICATION, 4),
+        (FunctionalDomain.IDENTIFICATION, 5),
+    ],
+)
+@pytest.mark.parametrize(
+    "status",
+    [NackStatus.UNKNOWN_ATTRIBUTE, NackStatus.ATTRIBUTE_NOT_AVAILABLE_TRY_LATER],
+)
+async def test_protocol_optional_connect_read_nack_logged_as_warning(
+    protocol: _AprilaireClientProtocol,
+    caplog,
+    functional_domain,
+    attribute: int,
+    status: NackStatus,
+):
+    packet = await _send_connect_read(protocol, functional_domain, attribute)
+
+    with caplog.at_level(logging.DEBUG, logger="pyaprilaire.client"):
+        protocol.data_received(_nack_frame(packet.sequence, int(status)))
+
+    record = _nack_record(caplog)
+    assert record.levelno == logging.WARNING
+    assert (
+        record.message == f"Received NACK: {status.name} for {functional_domain.name} "
+        f"{attribute}, sequence={packet.sequence}"
+    )
+
+
+@pytest.mark.parametrize(
+    "status",
+    [NackStatus.UNKNOWN_ATTRIBUTE, NackStatus.ATTRIBUTE_NOT_AVAILABLE_TRY_LATER],
+)
+async def test_protocol_essential_connect_read_nack_logged_as_error(
+    protocol: _AprilaireClientProtocol, caplog, status: NackStatus
+):
+    packet = await _send_connect_read(protocol, FunctionalDomain.CONTROL, 1)
+
+    with caplog.at_level(logging.DEBUG, logger="pyaprilaire.client"):
+        protocol.data_received(_nack_frame(packet.sequence, int(status)))
+
+    record = _nack_record(caplog)
+    assert record.levelno == logging.ERROR
+    assert "CONTROL 1" in record.message
+
+
+@pytest.mark.parametrize("connect_read", [True, False])
+async def test_protocol_nack_retry_log_level(
+    protocol: _AprilaireClientProtocol, caplog, connect_read: bool
+):
+    protocol._retry_packet = AsyncMock()
+    attribute = (FunctionalDomain.CONTROL, 1)
+
+    if connect_read:
+        packet = await _send_connect_read(protocol, *attribute)
+    else:
+        packet = Packet(Action.READ_REQUEST, *attribute)
+        await protocol._send_packet(packet)
+
+    with caplog.at_level(logging.DEBUG, logger="pyaprilaire.client"):
+        protocol.data_received(
+            _nack_frame(packet.sequence, int(NackStatus.BUFFER_FULL_OR_DEVICE_BUSY))
+        )
+
+    record = _nack_record(caplog)
+    assert record.levelno == (logging.WARNING if connect_read else logging.ERROR)
+    assert "CONTROL 1" in record.message
+    assert "retrying (1/2)" in record.message
+    assert protocol._in_flight_requests[packet.sequence] == (packet, 1, connect_read)
+
+
+@pytest.mark.parametrize(
+    "status",
+    [NackStatus.UNKNOWN_ATTRIBUTE, NackStatus.ATTRIBUTE_NOT_AVAILABLE_TRY_LATER],
+)
+async def test_protocol_caller_read_nack_logged_as_error(
+    protocol: _AprilaireClientProtocol, caplog, status: NackStatus
+):
+    packet = Packet(Action.READ_REQUEST, FunctionalDomain.CONTROL, 3)
+    await protocol._send_packet(packet)
+
+    with caplog.at_level(logging.DEBUG, logger="pyaprilaire.client"):
+        protocol.data_received(_nack_frame(packet.sequence, int(status)))
+
+    assert _nack_record(caplog).levelno == logging.ERROR
+
+
+async def test_protocol_reused_sequence_drops_connect_read_mark(
+    protocol: _AprilaireClientProtocol, caplog
+):
+    packet = await _send_connect_read(protocol, FunctionalDomain.CONTROL, 3)
+
+    # Cycle the sequence numbers so a caller's request reuses this one.
+    protocol.sequence = packet.sequence - 1
+    caller_packet = Packet(Action.READ_REQUEST, FunctionalDomain.CONTROL, 3)
+    await protocol._send_packet(caller_packet)
+    assert caller_packet.sequence == packet.sequence
+
+    with caplog.at_level(logging.DEBUG, logger="pyaprilaire.client"):
+        protocol.data_received(
+            _nack_frame(caller_packet.sequence, int(NackStatus.UNKNOWN_ATTRIBUTE))
+        )
+
+    assert _nack_record(caplog).levelno == logging.ERROR
+
+
+async def test_client_update_status_marks_only_its_own_reads(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    with patch("asyncio.sleep", new=AsyncMock()):
+        await client._update_status()
+
+    entries = protocol._in_flight_requests.values()
+    assert any(packet.action == Action.READ_REQUEST for packet, _, _ in entries)
+    assert all(
+        connect_read == (packet.action == Action.READ_REQUEST)
+        for packet, _, connect_read in entries
+    )
+    assert _CONNECT_READ.get() is False
+
+    await client.read_dehumidification_setpoint()
+    assert protocol._in_flight_requests[protocol.sequence][2] is False
+
+
+async def test_client_thermostat_name_fallback_is_connect_read(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    await _nack_thermostat_name_attribute(client, 5)
+    await asyncio.sleep(0)
+
+    packet, _, connect_read = protocol._in_flight_requests[protocol.sequence]
+    assert (packet.functional_domain, packet.attribute) == (
+        FunctionalDomain.IDENTIFICATION,
+        4,
+    )
+    assert connect_read
+    assert _CONNECT_READ.get() is False
+
+
+async def test_protocol_connect_read_nack_still_reaches_callback(
+    protocol: _AprilaireClientProtocol,
+):
+    packet = await _send_connect_read(protocol, FunctionalDomain.CONTROL, 3)
+
+    protocol.data_received(
+        _nack_frame(packet.sequence, int(NackStatus.UNKNOWN_ATTRIBUTE))
+    )
+    await asyncio.sleep(0)
+
+    protocol.data_received_callback.assert_awaited_once()
+    domain, attribute, error, sequence = protocol.data_received_callback.await_args.args
+    assert (domain, attribute, sequence) == (
+        FunctionalDomain.CONTROL,
+        3,
+        packet.sequence,
+    )
+    assert isinstance(error, NackError)
+    assert error.status == NackStatus.UNKNOWN_ATTRIBUTE
+
+
+async def test_protocol_connect_write_nack_logged_as_error(
+    protocol: _AprilaireClientProtocol, caplog
+):
+    packet = Packet(
+        Action.WRITE,
+        FunctionalDomain.CONTROL,
+        3,
+        data={Attribute.MODE: 1},
+    )
+    token = _CONNECT_READ.set(True)
+    try:
+        await protocol._send_packet(packet)
+    finally:
+        _CONNECT_READ.reset(token)
+
+    with caplog.at_level(logging.DEBUG, logger="pyaprilaire.client"):
+        protocol.data_received(
+            _nack_frame(packet.sequence, int(NackStatus.UNKNOWN_ATTRIBUTE))
+        )
+
+    assert _nack_record(caplog).levelno == logging.ERROR
+
+
+async def test_protocol_untracked_nack_logged_as_error(
+    protocol: _AprilaireClientProtocol, caplog
+):
+    with caplog.at_level(logging.DEBUG, logger="pyaprilaire.client"):
+        protocol.data_received(_nack_frame(42, int(NackStatus.UNKNOWN_ATTRIBUTE)))
+
+    record = _nack_record(caplog)
+    assert record.levelno == logging.ERROR
+    assert record.message == "Received NACK: UNKNOWN_ATTRIBUTE, sequence=42"
+
+
+async def test_client_unsupported_attribute_not_warned(client: AprilaireClient, caplog):
+    with caplog.at_level(logging.DEBUG, logger="pyaprilaire.client"):
+        await client.data_received(
+            FunctionalDomain.SENSORS,
+            1,
+            NackError(NackStatus.UNSUPPORTED_MODEL, 0x0A),
+            1,
+        )
+
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+async def test_protocol_nack_without_callback_is_logged(caplog):
+    protocol = _AprilaireClientProtocol(None)
+    packet = Packet(Action.READ_REQUEST, FunctionalDomain.CONTROL, 1)
+    await protocol._send_packet(packet)
+
+    with caplog.at_level(logging.DEBUG, logger="pyaprilaire.client"):
+        protocol.data_received(
+            _nack_frame(packet.sequence, int(NackStatus.UNKNOWN_ATTRIBUTE))
+        )
+
+    assert _nack_record(caplog).levelno == logging.ERROR
+    assert packet.sequence not in protocol._in_flight_requests
+
+
+def _connect_client(client: AprilaireClient) -> _AprilaireClientProtocol:
+    """Give `client` a current protocol with a live transport"""
+    protocol = client.create_protocol()
+    protocol.transport = Mock()
+    client.protocol = protocol
+    client.stopped = False
+    client.connected = True
+    return protocol
+
+
+async def _start_wait(client: AprilaireClient, timeout: int | None):
+    task = asyncio.ensure_future(client.read_control_and_wait(timeout))
+    await asyncio.sleep(0)
+    assert client.futures
+    return task
+
+
+@pytest.mark.parametrize("timeout", [60, None])
+async def test_client_connection_lost_fails_pending_waits(
+    client: AprilaireClient, timeout: int | None
+):
+    protocol = _connect_client(client)
+    client._reconnect_with_delay = AsyncMock()
+    task = await _start_wait(client, timeout)
+
+    protocol.connection_lost(None)
+
+    with pytest.raises(ConnectionLostError):
+        await asyncio.wait_for(task, 1)
+
+    assert client.futures == {}
+
+
+@pytest.mark.parametrize("timeout", [60, None])
+async def test_client_stop_listen_fails_pending_waits(
+    client: AprilaireClient, timeout: int | None
+):
+    _connect_client(client)
+    task = await _start_wait(client, timeout)
+
+    client.stop_listen()
+
+    with pytest.raises(ConnectionLostError):
+        await asyncio.wait_for(task, 1)
+
+    assert client.futures == {}
+
+
+async def test_client_stop_listen_fails_waits_without_connection(
+    client: AprilaireClient,
+):
+    _connect_client(client).transport = None
+    task = await _start_wait(client, 60)
+
+    client.stop_listen()
+
+    with pytest.raises(ConnectionLostError):
+        await asyncio.wait_for(task, 1)
+
+
+async def test_client_disconnect_fails_waits_of_live_connection(
+    client: AprilaireClient,
+):
+    # A periodic or one-shot reconnect drops the connection through here.
+    _connect_client(client)
+    task = await _start_wait(client, 60)
+
+    client._disconnect()
+
+    with pytest.raises(ConnectionLostError):
+        await asyncio.wait_for(task, 1)
+
+
+async def test_client_wait_after_connection_lost_keeps_waiting(
+    client: AprilaireClient,
+):
+    # A wait started during the reconnect backoff behaves as before.
+    protocol = _connect_client(client)
+    client._reconnect_with_delay = AsyncMock()
+    protocol.connection_lost(None)
+    task = await _start_wait(client, 60)
+
+    client._disconnect()
+    await asyncio.sleep(0)
+
+    assert not task.done()
+    task.cancel()
+
+
+async def test_client_stale_connection_lost_keeps_current_waits(
+    client: AprilaireClient,
+):
+    stale = _connect_client(client)
+    _connect_client(client)
+    task = await _start_wait(client, 60)
+
+    stale.connection_lost(None)
+    await asyncio.sleep(0)
+
+    assert not task.done()
+    task.cancel()
+
+
+async def test_client_old_wait_not_resolved_on_new_connection(
+    client: AprilaireClient,
+):
+    protocol = _connect_client(client)
+    client._reconnect_with_delay = AsyncMock()
+    task = await _start_wait(client, 60)
+    sequence = protocol.sequence
+
+    protocol.connection_lost(None)
+    _connect_client(client)
+
+    # A response on the new connection reusing the old sequence number.
+    await client.data_received(
+        FunctionalDomain.CONTROL, 1, {Attribute.MODE: 1}, sequence
+    )
+
+    with pytest.raises(ConnectionLostError):
+        await asyncio.wait_for(task, 1)
+
+
+def test_connection_lost_error_is_response_error():
+    assert issubclass(ConnectionLostError, AprilaireResponseError)
+    assert not issubclass(ConnectionLostError, ResponseTimeoutError)
+
+
+async def test_client_stop_listen_during_startup_logs_no_error(
+    client: AprilaireClient, caplog, monkeypatch
+):
+    # Stopping while `_update_status` waits in `configure_cos` fails that
+    # wait; the startup task must end quietly rather than log an error.
+    sleep = asyncio.sleep
+
+    async def no_delay(_delay, *args, **kwargs):
+        await sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", no_delay)
+
+    protocol = _connect_client(client)
+
+    with caplog.at_level(logging.ERROR, logger="pyaprilaire.client"):
+        protocol.connection_made(Mock(asyncio.Transport))
+        tasks = set(protocol._connection_tasks)
+
+        async def cos_read_pending():
+            while (FunctionalDomain.STATUS, 1) not in client.futures:
+                await sleep(0)
+
+        await asyncio.wait_for(cos_read_pending(), 1)
+
+        client.stop_listen()
+        # A real transport reports `connection_lost` on a later loop turn.
+        await sleep(0)
+        protocol.connection_lost(None)
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert "Connection task failed" not in caplog.text
+    assert not protocol._connection_tasks
