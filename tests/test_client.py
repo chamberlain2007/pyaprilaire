@@ -1143,6 +1143,22 @@ async def test_client_set_hold(
     )
 
 
+async def test_client_set_heat_blast(
+    client: AprilaireClient, protocol: _AprilaireClientProtocol
+):
+    await client.set_heat_blast(True)
+
+    assertPacketQueueContains(
+        protocol,
+        Packet(
+            Action.WRITE,
+            FunctionalDomain.SCHEDULING,
+            5,
+            data={Attribute.HEAT_BLAST: 1},
+        ),
+    )
+
+
 async def test_client_set_dehumidification_setpoint(
     client: AprilaireClient, protocol: _AprilaireClientProtocol
 ):
