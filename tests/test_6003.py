@@ -7,7 +7,7 @@ import pytest
 from pyaprilaire.client import (
     _AprilaireClientProtocol,
 )
-from pyaprilaire.const import Action, Attribute, FunctionalDomain
+from pyaprilaire.const import Action, Attribute, FunctionalDomain, ScheduleEvent
 from pyaprilaire.packet import Packet
 
 
@@ -58,3 +58,80 @@ def test_heat_blast_cos_decodes():
     received = next(Packet.parse(wire([5, 3, 5, 0])))
     assert received.action == Action.COS
     assert received.data[Attribute.HEAT_BLAST] == 0
+
+
+# Day 1 as read from a 6003 (model 28)
+SCHEDULE_DAY_1 = [
+    1,
+    0,
+    6,
+    2,
+    21,
+    89,
+    0,
+    8,
+    2,
+    80,
+    93,
+    0,
+    17,
+    2,
+    21,
+    89,
+    0,
+    22,
+    2,
+    80,
+    91,
+]
+SCHEDULE_DAY_1_EVENTS = [
+    ScheduleEvent(0, 6, 2, 21.0, 25.5),
+    ScheduleEvent(0, 8, 2, 16.5, 29.5),
+    ScheduleEvent(0, 17, 2, 21.0, 25.5),
+    ScheduleEvent(0, 22, 2, 16.5, 27.5),
+]
+
+
+def test_schedule_day_decodes_day_and_events():
+    packet = next(Packet.parse(wire([3, 3, 3, *SCHEDULE_DAY_1])))
+    assert packet.data == {
+        Attribute.SCHEDULE_DAY: 1,
+        Attribute.SCHEDULE_EVENTS: SCHEDULE_DAY_1_EVENTS,
+    }
+
+
+def test_schedule_day_response_serializes_to_captured_bytes():
+    packet = Packet(
+        Action.READ_RESPONSE,
+        FunctionalDomain.SCHEDULING,
+        3,
+        data={
+            Attribute.SCHEDULE_DAY: 1,
+            Attribute.SCHEDULE_EVENTS: SCHEDULE_DAY_1_EVENTS,
+        },
+    )
+    assert packet.serialize()[4:-1] == bytes([3, 3, 3, *SCHEDULE_DAY_1])
+
+
+def test_schedule_day_without_events_serializes_null_events():
+    packet = Packet(
+        Action.WRITE, FunctionalDomain.SCHEDULING, 3, data={Attribute.SCHEDULE_DAY: 2}
+    )
+    assert packet.serialize()[4:-1] == bytes([1, 3, 3, 2, *[0] * 20])
+
+
+def test_schedule_day_request_decodes_day_only():
+    packet = next(Packet.parse(wire([2, 3, 3, 4])))
+    assert packet.data == {Attribute.SCHEDULE_DAY: 4}
+
+
+def test_truncated_schedule_day_is_not_decoded():
+    packet = next(Packet.parse(wire([3, 3, 3, *SCHEDULE_DAY_1[:-1]]), strict=False))
+    assert packet.error == "Frame is too short for schedule_events"
+
+
+@pytest.mark.asyncio
+async def test_read_schedule_day_sends_the_day():
+    protocol = _AprilaireClientProtocol(AsyncMock())
+    assert await protocol.read_schedule_day(3) == 1
+    assert protocol.packet_queue.get_nowait().serialize()[4:-1] == bytes([2, 3, 3, 3])

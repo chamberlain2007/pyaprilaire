@@ -1644,6 +1644,27 @@ async def test_client_read_and_wait_sends_request_and_waits_on_its_own_sequence(
     assert result == {"result": "ok"}
 
 
+async def test_client_read_schedule_day_and_wait_sends_the_day(
+    client: AprilaireClient,
+    protocol: _AprilaireClientProtocol,
+):
+    """`read_schedule_day_and_wait` must send the day with its request, then
+    wait pinned to that request's sequence number."""
+
+    wait_for_response_mock = AsyncMock(return_value={"result": "ok"})
+    client.wait_for_response = wait_for_response_mock
+
+    result = await client.read_schedule_day_and_wait(2, 5)
+
+    sent = protocol.packet_queue.get_nowait()
+    assert sent.serialize()[4:-1] == bytes([2, 3, 3, 2])
+
+    wait_for_response_mock.assert_called_once_with(
+        FunctionalDomain.SCHEDULING, 3, 5, sequence=1
+    )
+    assert result == {"result": "ok"}
+
+
 async def test_client_read_mac_address_and_wait_pins_to_its_own_sequence(
     client: AprilaireClient,
 ):
