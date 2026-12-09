@@ -95,10 +95,12 @@ MAPPING = {
                 (None, None),  # 4
                 (None, None),  # 5
                 (None, None),  # 6
-                (None, None),  # 7
-                (Attribute.DAT_LOW_LIMIT, ValueType.TEMPERATURE),  # 8
+                # DAT limits are setting indexes (6003: high = 115 + 5 * index F);
+                # byte 10 is a check value, not a temperature.
+                (Attribute.DAT_LOW_LIMIT, ValueType.INTEGER),  # 7
+                (Attribute.DAT_HIGH_LIMIT, ValueType.INTEGER),  # 8
                 (None, None),  # 9
-                (Attribute.DAT_HIGH_LIMIT, ValueType.TEMPERATURE),  # 10
+                (None, None),  # 10
             ],
         },
         FunctionalDomain.CONTROL: {
