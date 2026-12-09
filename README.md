@@ -57,6 +57,10 @@ asyncio.run(main())
 
 If the initial connection fails, `start_listen()` logs the error and returns normally while the client retries in the background. On each connection the client requests the thermostat's status, settings and identification and subscribes to change of state (COS) updates, so most values arrive through the callback without being asked for. Writes such as `update_setpoint` don't wait for an answer; the thermostat's COS update reports the new value.
 
+A write can also be ignored without any sign of it. A 6003 has been seen to drop a `CONTROL 1` write (setpoints, mode or fan) sent within a few seconds of a setpoint change made in the AprilAire app: no NACK, no COS update, and the old value stays. It is intermittent: some writes sent right after the app change still took effect, and every write sent ten seconds or more after it did. Where a write matters, read it back with `read_control_and_wait` and send it again if the old value is still there.
+
+`set_written_outdoor_temperature_value` needs the thermostat's outdoor temperature sensor set to Automation in the installer menu. The thermostat treats the written value as stale ten minutes after the last write, and closing the installer menu clears it; either way the thermostat shows an outdoor temperature fault, and the AprilAire app sends a fault alert, until the value is written again. Write it more often than every ten minutes.
+
 The `read_*_and_wait` methods return the decoded values for one request. They raise `ResponseTimeoutError` if no answer arrives in time, `NackError` if the thermostat rejects the request, and `ConnectionLostError` if the connection is lost or the client is stopped first; all derive from `AprilaireResponseError`. When the rejection shows the model doesn't implement the attribute at all, the error is an `UnsupportedAttributeError`, the client remembers it, and `is_attribute_supported` then returns `False` for that attribute. The model-dependent sensor reads (`read_sensor_values*`, `read_written_outdoor_temperature*`) check this and raise without asking the thermostat again. Similarly, `read_thermostat_name*` raises `UnsupportedThermostatNameError` without asking the thermostat again once both name attributes have been refused.
 
 # Interactive session
@@ -181,6 +185,12 @@ python -m pyaprilaire.cli --host localhost
 
 # Caution regarding device limitations
 
-Due to limitations of the thermostats, only one home automation connection to a device is permitted at one time (the AprilAire app is not included in this limitation as it uses a separate protocol). Attempting to connecting multiple times to the same thermostat simultaneously can cause various issues, including the thermostat becoming unresponsive and shutting down. If this does occur, power cycling the thermostat should restore functionality.
+Due to limitations of the thermostats, only one home automation connection to a device is permitted at one time (the AprilAire app is not included in this limitation as it uses a separate protocol). Attempting to connecting multiple times to the same thermostat simultaneously can cause various issues, including the thermostat becoming unresponsive and shutting down. If this does occur, power cycling the thermostat should restore functionality. A 6003 accepts two connections, one per zone, as described below.
 
 The socket that is exposed by the thermostat can be unreliable in general. In some cases, it can silently drop the connection or otherwise stop responding. The integration handles this by quietly disconnecting and reconnecting every hour, which generally improves stability. In some cases, however, there may be periods where the change of state (COS) packets aren't received, potentially causing stale data to be shown until the connection is reset. *If this happens to you frequently and you are able to capture the packets at the time via Wireshark showing the state of the socket, this data would be valuable to share.*
+
+## 6000-series zones
+
+This was measured on a 6003 (firmware 2.02.2). Port 7000 accepts two connections at once, and each is bound to a zone for as long as it stays open. A new connection takes the lowest free slot: the first answers as Zone 1, the second as Zone 2, and a third is refused. On the Zone 2 connection, `IDENTIFICATION 2` reports model 25 instead of 28, `IDENTIFICATION 4` reports that zone's name, and control and sensor reads and writes apply to Zone 2.
+
+So if a stale socket or another client still holds the first slot, a new client gets Zone 2 without any error, and a quick reconnect can do the same. A client can tell which zone it has from `Attribute.MODEL_NUMBER`, which the client reads on each connection. Model 25 is not in `MODELS`, as it is a zone of a 6003 rather than a separate product.
