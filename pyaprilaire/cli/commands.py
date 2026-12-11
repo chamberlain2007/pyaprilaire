@@ -246,6 +246,9 @@ class MappingField:
         if self.value_type == ValueType.MAC_ADDRESS:
             return list(parse_hex_bytes(text))
 
+        if self.value_type == ValueType.SCHEDULE_EVENTS:
+            raise ValueError(f"{self.name} cannot be entered from the CLI")
+
         if self.value_type in (
             ValueType.TEMPERATURE,
             ValueType.TEMPERATURE_REQUIRED,

@@ -1,5 +1,6 @@
 """Constants for the AprilAire integration"""
 
+from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 
 
@@ -149,6 +150,10 @@ class Attribute(StrEnum):
         "written_outdoor_temperature_available"  # spec 5.4
     )
 
+    # Schedule Day (spec 3.3)
+    SCHEDULE_DAY = "schedule_day"
+    SCHEDULE_EVENTS = "schedule_events"
+
     # Schedule Hold (spec 3.4)
     HOLD_FAN_MODE = "hold_fan_mode"
     HOLD_HEAT_SETPOINT = "hold_heat_setpoint"
@@ -231,6 +236,20 @@ class FanMode(IntEnum):
     ON = 1
     AUTO = 2
     CIRCULATE = 3
+
+
+@dataclass(frozen=True)
+class ScheduleEvent:
+    """One event of a Schedule Day (spec 3.3).
+
+    `heat_setpoint` and `cool_setpoint` are in the thermostat's units.
+    """
+
+    minute: int
+    hour: int
+    fan_mode: int
+    heat_setpoint: float
+    cool_setpoint: float
 
 
 class HoldType(IntEnum):

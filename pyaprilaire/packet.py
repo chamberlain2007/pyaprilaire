@@ -7,7 +7,7 @@ from typing import Any
 
 from crc import Calculator, Configuration
 
-from .const import Action, Attribute, FunctionalDomain
+from .const import Action, Attribute, FunctionalDomain, ScheduleEvent
 
 crc_calculator = Calculator(
     Configuration(
@@ -32,6 +32,11 @@ class ValueType(Enum):
     HUMIDITY = 5
     MAC_ADDRESS = 6
     TEXT = 7
+    SCHEDULE_EVENTS = 8
+
+
+# Minute, hour, fan mode, heat setpoint, cool setpoint
+SCHEDULE_EVENT_LENGTH = 5
 
 
 MAPPING = {
@@ -131,6 +136,12 @@ MAPPING = {
             ],
         },
         FunctionalDomain.SCHEDULING: {
+            # Spec 3.3. A read request carries only the day; the response
+            # echoes it before the events.
+            3: [
+                (Attribute.SCHEDULE_DAY, ValueType.INTEGER),
+                (Attribute.SCHEDULE_EVENTS, ValueType.SCHEDULE_EVENTS, 4),
+            ],
             4: [
                 (Attribute.HOLD, ValueType.INTEGER),
                 (Attribute.HOLD_FAN_MODE, ValueType.INTEGER),
@@ -488,6 +499,21 @@ class Packet:
                     f"{value:02x}" for value in body[data_index : data_index + 6]
                 )
                 data_index += 6
+            elif value_type == ValueType.SCHEDULE_EVENTS:
+                events_length = extra_attribute_info[0] * SCHEDULE_EVENT_LENGTH
+
+                if data_index + events_length - 1 > final_index:
+                    return f"Frame is too short for {attribute_name}"
+
+                packet.data[attribute_name] = [
+                    self._decode_schedule_event(
+                        body[index : index + SCHEDULE_EVENT_LENGTH]
+                    )
+                    for index in range(
+                        data_index, data_index + events_length, SCHEDULE_EVENT_LENGTH
+                    )
+                ]
+                data_index += events_length
             else:
                 text_length = extra_attribute_info[0]
 
@@ -544,6 +570,30 @@ class Packet:
         return temperature_value
 
     @classmethod
+    def _decode_schedule_event(self, raw_event: bytes) -> ScheduleEvent:
+        """Decode one Schedule Day event from the thermostat"""
+        minute, hour, fan_mode, heat_setpoint, cool_setpoint = raw_event
+
+        return ScheduleEvent(
+            minute,
+            hour,
+            fan_mode,
+            self._decode_temperature(heat_setpoint),
+            self._decode_temperature(cool_setpoint),
+        )
+
+    @classmethod
+    def _encode_schedule_event(self, event: ScheduleEvent) -> list[int]:
+        """Encode one Schedule Day event for sending to the thermostat"""
+        return [
+            event.minute,
+            event.hour,
+            event.fan_mode,
+            self._encode_temperature(event.heat_setpoint),
+            self._encode_temperature(event.cool_setpoint),
+        ]
+
+    @classmethod
     def _decode_humidity(self, raw_value: int) -> int:
         """Decode a humidity value from the thermostat"""
         if raw_value < 0 or raw_value > 100:
@@ -584,6 +634,18 @@ class Packet:
                         "serialize as NULL, making this write a no-op"
                     )
 
+                if (
+                    self.action == Action.WRITE
+                    and self.functional_domain == FunctionalDomain.SCHEDULING
+                    and self.attribute == 3
+                    and self.data.get(Attribute.SCHEDULE_DAY) is None
+                ):
+                    # Spec 3.3 has no NULL for Day: 0 is Sunday.
+                    raise ValueError(
+                        f"Write to {self.functional_domain!s}/{self.attribute} "
+                        f"needs {Attribute.SCHEDULE_DAY}"
+                    )
+
                 for attribute_info in mapped_attributes:
                     attribute_name, value_type, extra_attribute_info = (
                         attribute_info[0],
@@ -602,6 +664,16 @@ class Packet:
                         elif value_type == ValueType.TEXT:
                             text_length = extra_attribute_info[0]
                             payload.extend([0] * (text_length + 1))
+                        elif value_type == ValueType.SCHEDULE_EVENTS:
+                            # Spec section 3.3 defines no NULL for these fields.
+                            if self.action == Action.WRITE:
+                                raise ValueError(
+                                    f"Write to {self.functional_domain!s}/"
+                                    f"{self.attribute} needs {attribute_name}"
+                                )
+                            payload.extend(
+                                [0] * (extra_attribute_info[0] * SCHEDULE_EVENT_LENGTH)
+                            )
                         else:
                             payload.append(0)
                     elif (
@@ -625,6 +697,24 @@ class Packet:
                                 payload.append(0)
                             else:
                                 payload.append(ord(data_value[i]))
+                    elif value_type == ValueType.SCHEDULE_EVENTS:
+                        event_count = extra_attribute_info[0]
+                        if not isinstance(data_value, (list, tuple)):
+                            raise ValueError(
+                                f"{attribute_name} needs a list of {event_count} events"
+                            )
+                        if len(data_value) != event_count:
+                            raise ValueError(
+                                f"{attribute_name} needs {event_count} events, "
+                                f"got {len(data_value)}"
+                            )
+                        for event in data_value:
+                            if not isinstance(event, ScheduleEvent):
+                                raise ValueError(
+                                    f"{attribute_name} needs ScheduleEvent items, "
+                                    f"got {type(event).__name__}"
+                                )
+                            payload.extend(self._encode_schedule_event(event))
                     else:  # pragma: no cover
                         # Guards against a ValueType member added without a
                         # branch above.
