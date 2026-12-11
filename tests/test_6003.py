@@ -113,11 +113,36 @@ def test_schedule_day_response_serializes_to_captured_bytes():
     assert packet.serialize()[4:-1] == bytes([3, 3, 3, *SCHEDULE_DAY_1])
 
 
-def test_schedule_day_without_events_serializes_null_events():
+def test_schedule_day_write_without_events_is_rejected():
     packet = Packet(
         Action.WRITE, FunctionalDomain.SCHEDULING, 3, data={Attribute.SCHEDULE_DAY: 2}
     )
-    assert packet.serialize()[4:-1] == bytes([1, 3, 3, 2, *[0] * 20])
+    with pytest.raises(ValueError, match="schedule_events"):
+        packet.serialize()
+
+
+@pytest.mark.parametrize("count", [0, 3, 5])
+def test_schedule_day_with_wrong_event_count_is_rejected(count):
+    events = (SCHEDULE_DAY_1_EVENTS * 2)[:count]
+    packet = Packet(
+        Action.WRITE,
+        FunctionalDomain.SCHEDULING,
+        3,
+        data={Attribute.SCHEDULE_DAY: 1, Attribute.SCHEDULE_EVENTS: events},
+    )
+    with pytest.raises(ValueError, match=f"needs 4 events, got {count}"):
+        packet.serialize()
+
+
+def test_schedule_day_with_non_list_events_is_rejected():
+    packet = Packet(
+        Action.WRITE,
+        FunctionalDomain.SCHEDULING,
+        3,
+        data={Attribute.SCHEDULE_DAY: 1, Attribute.SCHEDULE_EVENTS: 1},
+    )
+    with pytest.raises(ValueError, match="needs a list of 4 events"):
+        packet.serialize()
 
 
 def test_schedule_day_request_decodes_day_only():

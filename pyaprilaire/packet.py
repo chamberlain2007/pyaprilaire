@@ -653,6 +653,12 @@ class Packet:
                             text_length = extra_attribute_info[0]
                             payload.extend([0] * (text_length + 1))
                         elif value_type == ValueType.SCHEDULE_EVENTS:
+                            # Spec section 3.3 defines no NULL for these fields.
+                            if self.action == Action.WRITE:
+                                raise ValueError(
+                                    f"Write to {self.functional_domain!s}/"
+                                    f"{self.attribute} needs {attribute_name}"
+                                )
                             payload.extend(
                                 [0] * (extra_attribute_info[0] * SCHEDULE_EVENT_LENGTH)
                             )
@@ -680,6 +686,16 @@ class Packet:
                             else:
                                 payload.append(ord(data_value[i]))
                     elif value_type == ValueType.SCHEDULE_EVENTS:
+                        event_count = extra_attribute_info[0]
+                        if not isinstance(data_value, (list, tuple)):
+                            raise ValueError(
+                                f"{attribute_name} needs a list of {event_count} events"
+                            )
+                        if len(data_value) != event_count:
+                            raise ValueError(
+                                f"{attribute_name} needs {event_count} events, "
+                                f"got {len(data_value)}"
+                            )
                         for event in data_value:
                             payload.extend(self._encode_schedule_event(event))
                     else:  # pragma: no cover
