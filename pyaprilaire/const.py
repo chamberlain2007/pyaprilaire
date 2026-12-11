@@ -240,7 +240,7 @@ class FanMode(IntEnum):
 
 @dataclass(frozen=True)
 class ScheduleEvent:
-    """One event of a Schedule Day (spec 3.3), as observed on a 6003.
+    """One event of a Schedule Day (spec 3.3).
 
     `heat_setpoint` and `cool_setpoint` are in the thermostat's units.
     """

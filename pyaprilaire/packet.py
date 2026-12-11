@@ -136,8 +136,8 @@ MAPPING = {
             ],
         },
         FunctionalDomain.SCHEDULING: {
-            # Event layout observed on a 6003 (model 28). A read request
-            # carries only the day; the response echoes it before the events.
+            # Spec 3.3. A read request carries only the day; the response
+            # echoes it before the events.
             3: [
                 (Attribute.SCHEDULE_DAY, ValueType.INTEGER),
                 (Attribute.SCHEDULE_EVENTS, ValueType.SCHEDULE_EVENTS, 4),
@@ -634,6 +634,18 @@ class Packet:
                         "serialize as NULL, making this write a no-op"
                     )
 
+                if (
+                    self.action == Action.WRITE
+                    and self.functional_domain == FunctionalDomain.SCHEDULING
+                    and self.attribute == 3
+                    and self.data.get(Attribute.SCHEDULE_DAY) is None
+                ):
+                    # Spec 3.3 has no NULL for Day: 0 is Sunday.
+                    raise ValueError(
+                        f"Write to {self.functional_domain!s}/{self.attribute} "
+                        f"needs {Attribute.SCHEDULE_DAY}"
+                    )
+
                 for attribute_info in mapped_attributes:
                     attribute_name, value_type, extra_attribute_info = (
                         attribute_info[0],
@@ -697,6 +709,11 @@ class Packet:
                                 f"got {len(data_value)}"
                             )
                         for event in data_value:
+                            if not isinstance(event, ScheduleEvent):
+                                raise ValueError(
+                                    f"{attribute_name} needs ScheduleEvent items, "
+                                    f"got {type(event).__name__}"
+                                )
                             payload.extend(self._encode_schedule_event(event))
                     else:  # pragma: no cover
                         # Guards against a ValueType member added without a

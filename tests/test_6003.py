@@ -145,6 +145,32 @@ def test_schedule_day_with_non_list_events_is_rejected():
         packet.serialize()
 
 
+def test_schedule_day_write_without_day_is_rejected():
+    packet = Packet(
+        Action.WRITE,
+        FunctionalDomain.SCHEDULING,
+        3,
+        data={Attribute.SCHEDULE_EVENTS: SCHEDULE_DAY_1_EVENTS},
+    )
+    with pytest.raises(ValueError, match="needs schedule_day"):
+        packet.serialize()
+
+
+@pytest.mark.parametrize("bad_event", [(0, 6, 2, 21.0, 25.5), None])
+def test_schedule_day_with_non_event_items_is_rejected(bad_event):
+    packet = Packet(
+        Action.WRITE,
+        FunctionalDomain.SCHEDULING,
+        3,
+        data={
+            Attribute.SCHEDULE_DAY: 1,
+            Attribute.SCHEDULE_EVENTS: [*SCHEDULE_DAY_1_EVENTS[:3], bad_event],
+        },
+    )
+    with pytest.raises(ValueError, match="needs ScheduleEvent items"):
+        packet.serialize()
+
+
 def test_schedule_day_request_decodes_day_only():
     packet = next(Packet.parse(wire([2, 3, 3, 4])))
     assert packet.data == {Attribute.SCHEDULE_DAY: 4}
