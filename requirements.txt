@@ -39,7 +39,7 @@ markdown-it-py[linkify]==4.3.0
     #   mdit-py-plugins
     #   rich
     #   textual
-mdit-py-plugins==0.6.1
+mdit-py-plugins==0.7.0
     # via textual
 mdurl==0.1.2
     # via markdown-it-py
