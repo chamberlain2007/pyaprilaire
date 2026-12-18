@@ -52,7 +52,7 @@ packaging==26.4
     #   wheel
 pip-tools==7.6.1
     # via pyaprilaire (pyproject.toml)
-platformdirs==4.13.0
+platformdirs==4.15.1
     # via
     #   textual
     #   virtualenv
