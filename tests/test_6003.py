@@ -113,6 +113,16 @@ def test_schedule_day_response_serializes_to_captured_bytes():
     assert packet.serialize()[4:-1] == bytes([3, 3, 3, *SCHEDULE_DAY_1])
 
 
+def test_schedule_day_response_without_events_zero_fills_them():
+    packet = Packet(
+        Action.READ_RESPONSE,
+        FunctionalDomain.SCHEDULING,
+        3,
+        data={Attribute.SCHEDULE_DAY: 1},
+    )
+    assert packet.serialize()[4:-1] == bytes([3, 3, 3, 1, *[0] * 20])
+
+
 def test_schedule_day_write_without_events_is_rejected():
     packet = Packet(
         Action.WRITE, FunctionalDomain.SCHEDULING, 3, data={Attribute.SCHEDULE_DAY: 2}
