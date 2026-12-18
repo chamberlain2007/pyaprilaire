@@ -29,7 +29,25 @@ def test_zone_system_settings_decode_count_and_limits():
     packet = next(Packet.parse(wire([3, 1, 10, 1, 0, 2, 1, 1, 1, 1, 10, 10, 1, 47])))
     assert packet.data[Attribute.ZONE_COUNT] == 2
     assert packet.data[Attribute.DAT_LOW_LIMIT] == 10
-    assert packet.data[Attribute.DAT_HIGH_LIMIT] == 47
+    assert packet.data[Attribute.DAT_HIGH_LIMIT] == 10
+
+
+@pytest.mark.parametrize(
+    ("body", "low", "high"),
+    [
+        # Screen values: low 3.5 C / high 74 C, low 4 C / high 71 C,
+        # low 4 C / high 80 C, low 4 C / high 65 C.
+        ([1, 0, 2, 1, 1, 1, 1, 9, 10, 1, 229], 9, 10),
+        ([1, 0, 2, 1, 1, 1, 1, 10, 9, 1, 2], 10, 9),
+        ([1, 0, 2, 1, 1, 1, 1, 10, 12, 1, 117], 10, 12),
+        ([1, 0, 2, 1, 1, 1, 1, 10, 7, 1, 111], 10, 7),
+    ],
+)
+def test_zone_system_settings_dat_limits_follow_screen(body, low, high):
+    packet = next(Packet.parse(wire([3, 1, 10, *body])))
+    assert packet.data[Attribute.DAT_LOW_LIMIT] == low
+    assert packet.data[Attribute.DAT_HIGH_LIMIT] == high
+    assert packet.data[Attribute.ZONE_COUNT] == 2
 
 
 def test_heat_blast_round_trip():
