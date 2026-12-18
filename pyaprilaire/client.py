@@ -806,6 +806,15 @@ class _AprilaireClientProtocol(asyncio.Protocol):
             Packet(Action.READ_REQUEST, FunctionalDomain.SETUP, 10)
         )
 
+    async def read_schedule_day(self, day: int):
+        """Send a request for the schedule of `day` (spec 3.3).
+
+        The 6003 answers days 0-6 and NACKs day 7 with status 0x23.
+        """
+        return await self._send_packet(
+            Packet(Action.READ_REQUEST, FunctionalDomain.SCHEDULING, 3, raw_data=[day])
+        )
+
     async def read_heat_blast(self):
         """Send a request for the Heat Blast state (SCHEDULING attribute 5)"""
         return await self._send_packet(
@@ -1462,6 +1471,18 @@ class AprilaireClient(SocketClient):
         sequence = await self.read_zone_system_settings()
         return await self.wait_for_response(
             FunctionalDomain.SETUP, 10, timeout, sequence=sequence
+        )
+
+    async def read_schedule_day(self, day: int):
+        """Send a request for the schedule of `day` (spec 3.3)"""
+        return await self.protocol.read_schedule_day(day)
+
+    async def read_schedule_day_and_wait(self, day: int, timeout: int | None = None):
+        """Send a request for the schedule of `day` (spec 3.3) and wait for the
+        response"""
+        sequence = await self.read_schedule_day(day)
+        return await self.wait_for_response(
+            FunctionalDomain.SCHEDULING, 3, timeout, sequence=sequence
         )
 
     async def read_heat_blast(self):
