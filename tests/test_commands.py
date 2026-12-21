@@ -353,5 +353,13 @@ def test_mapping_field_rejects_a_bad_integer():
         field.parse("cool")
 
 
+def test_mapping_field_rejects_typed_schedule_events():
+    field = MappingField("schedule_events", ValueType.SCHEDULE_EVENTS)
+
+    assert field.parse("") is None
+    with pytest.raises(ValueError, match="cannot be entered from the CLI"):
+        field.parse("1")
+
+
 def test_mapping_fields_for_an_unknown_domain():
     assert mapping_fields(Action.WRITE, FunctionalDomain.ALERTS, 1) == []
