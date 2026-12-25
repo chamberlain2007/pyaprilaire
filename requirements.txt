@@ -50,7 +50,7 @@ packaging==26.4
     #   build
     #   pytest
     #   wheel
-pip-tools==7.6.1
+pip-tools==7.7.0
     # via pyaprilaire (pyproject.toml)
 platformdirs==4.15.1
     # via
