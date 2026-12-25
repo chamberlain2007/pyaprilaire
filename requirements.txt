@@ -22,7 +22,7 @@ crc==8.0.0
     # via pyaprilaire (pyproject.toml)
 distlib==0.4.3
     # via virtualenv
-filelock==4.6.1
+filelock==4.7.0
     # via
     #   python-discovery
     #   virtualenv
